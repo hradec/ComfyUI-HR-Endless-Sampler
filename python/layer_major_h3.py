@@ -279,11 +279,11 @@ def _streamed_exact_attention(q_gpu, k_chunks, v_chunks, kv_indices, device, out
                 k_cur, v_cur = k_next, v_next
             return acc_out.to(out_dtype).squeeze(0).transpose(0, 1).contiguous().reshape(q_gpu.shape[2], -1)
         except comfy.model_management.OOM_EXCEPTION:
-            # Drop double-buffered temporaries, flush AIMDO VBAR + CUDA cache, and retry single-buffered.
+            # Drop double-buffered temporaries, sync + flush PyTorch slabs (never unmap VBAR mid-block), and retry single-buffered.
             acc_out = None
             acc_lse = None
-            torch.cuda.synchronize(device)
-            _reclaim_comfy_vram_cache(device, pair_bytes * 4)
+            k_cur = v_cur = k_next = v_next = None
+            _reclaim_in_block_vram(device)
     for j in kv_indices:
         k_j = k_chunks[j].to(device, non_blocking=True)
         v_j = v_chunks[j].to(device, non_blocking=True)
@@ -309,18 +309,31 @@ def _select_kv_indices(chunk_idx, prefix_indices, video_indices, attention_scope
     return list(prefix_indices) + [video_indices[k] for k in range(lo, hi)]
 
 
-def _reclaim_comfy_vram_cache(device, needed_bytes, active_model=None):
-    """Unpin finished AIMDO VBAR casts, flush PyTorch slabs, and evict DynamicVRAM cached blocks."""
+def _reclaim_in_block_vram(device):
+    """Safely flush PyTorch allocator cache mid-block without unpinning active AIMDO VBAR casts."""
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+        comfy.model_management.soft_empty_cache()
+
+
+def _reclaim_comfy_vram_cache(device, needed_bytes, active_model=None, allow_vbar_cleanup=True):
+    """Flush PyTorch slabs and evict DynamicVRAM cached blocks safely at forward-pass boundaries.
+
+    allow_vbar_cleanup=True is ONLY safe before make_prefetch_queue() starts (no active VBAR pins).
+    While a prefetch_queue is live, calling cleanup_vbar_casts() or partially_unload() on the active
+    model can unmap in-flight VBAR/cudaMallocAsync weights and trigger SIGABRT in ~TensorImpl().
+    """
     if device.type != "cuda" or needed_bytes <= 0:
         return comfy.model_management.get_free_memory(device) if device.type == "cuda" else 0
-    # Unpin any completed AIMDO VBAR cast allocations first so vbar.free_memory() can evict their pages.
-    if hasattr(comfy.model_management, "cleanup_vbar_casts"):
+    # Synchronize all CUDA streams before flushing allocator or DynamicVRAM slabs.
+    torch.cuda.synchronize(device)
+    if allow_vbar_cleanup and hasattr(comfy.model_management, "cleanup_vbar_casts"):
         comfy.model_management.cleanup_vbar_casts()
     comfy.model_management.soft_empty_cache()
     free_vram = comfy.model_management.get_free_memory(device)
     if free_vram >= needed_bytes:
         return free_vram
-    # Partition loaded models into stale models (evict first) vs the active MiniMaxH3 model (partially unload only).
+    # Partition loaded models into stale models (evict first) vs the active MiniMaxH3 model.
     loaded = list(getattr(comfy.model_management, "current_loaded_models", ()))
     keep_loaded = []
     stale_dynamic = []
@@ -339,10 +352,11 @@ def _reclaim_comfy_vram_cache(device, needed_bytes, active_model=None):
     if loaded:
         comfy.model_management.free_memory(needed_bytes, device, keep_loaded=keep_loaded)
     free_vram = comfy.model_management.get_free_memory(device)
-    # Evict AIMDO DynamicVRAM VBAR pages (stale dynamic models first, then past-layer blocks of active model).
-    if free_vram < needed_bytes and (stale_dynamic or active_dynamic):
+    # Evict AIMDO DynamicVRAM VBAR pages: stale models always; active model ONLY when allow_vbar_cleanup=True.
+    evict_targets = (stale_dynamic + active_dynamic) if allow_vbar_cleanup else stale_dynamic
+    if free_vram < needed_bytes and evict_targets:
         deficit = needed_bytes - free_vram
-        for patcher in stale_dynamic + active_dynamic:
+        for patcher in evict_targets:
             if deficit <= 0:
                 break
             freed = patcher.partially_unload(patcher.offload_device, deficit)
@@ -502,24 +516,35 @@ def _project_chunk_qkv(block, h, s, e, shift_msa, scale_msa, mod_segments, layou
 
 
 def _finish_chunk_ffn(block, h, s, e, attn_out, gate_msa, shift_mlp, scale_mlp, gate_mlp, mod_segments, device, active_model=None):
-    """Apply attention out_proj + residual + norm2 + MLP + residual to chunk [s:e] and write back to h."""
+    """Apply attention out_proj + residual + norm2 + MLP + residual to chunk [s:e] and write back to h.
+
+    On OOM, flushes PyTorch allocator slabs without touching active AIMDO VBAR casts and splits
+    [s:e] into two exact half-slices (all ops are token-independent) so peak MLP VRAM halves safely.
+    """
+    n_tok = e - s
     segs_c = _slice_mod_segments(mod_segments, s, e)
-    for attempt in range(2):
-        try:
-            x_c = h[s:e].to(device, non_blocking=True)
-            if x_c.data_ptr() == h.data_ptr() or x_c.device == h.device:
-                x_c = x_c.clone()
-            x_c = h3_model._mod_gate(x_c, gate_msa, block.attn.out_proj(attn_out), segs_c)
-            h2_c = h3_model._mod_scale_shift(block.norm2(x_c), shift_mlp, scale_mlp, segs_c)
-            x_c = h3_model._mod_gate(x_c, gate_mlp, block.mlp(h2_c), segs_c)
-            del h2_c
-            h[s:e].copy_(x_c)
-            del x_c
-            return
-        except comfy.model_management.OOM_EXCEPTION:
-            if attempt == 1:
-                raise
-            _reclaim_comfy_vram_cache(device, 2 * 1024 * 1024 * 1024, active_model=active_model)
+    x_c = None
+    h2_c = None
+    try:
+        x_c = h[s:e].to(device, non_blocking=True)
+        if x_c.data_ptr() == h.data_ptr() or x_c.device == h.device:
+            x_c = x_c.clone()
+        x_c = h3_model._mod_gate(x_c, gate_msa, block.attn.out_proj(attn_out), segs_c)
+        h2_c = h3_model._mod_scale_shift(block.norm2(x_c), shift_mlp, scale_mlp, segs_c)
+        x_c = h3_model._mod_gate(x_c, gate_mlp, block.mlp(h2_c), segs_c)
+        del h2_c
+        h[s:e].copy_(x_c)
+        del x_c
+        return
+    except comfy.model_management.OOM_EXCEPTION:
+        x_c = None
+        h2_c = None
+        _reclaim_in_block_vram(device)
+        if n_tok <= 1:
+            raise
+        half = n_tok // 2
+        _finish_chunk_ffn(block, h, s, s + half, attn_out[:half], gate_msa, shift_mlp, scale_mlp, gate_mlp, mod_segments, device, active_model=active_model)
+        _finish_chunk_ffn(block, h, s + half, e, attn_out[half:], gate_msa, shift_mlp, scale_mlp, gate_mlp, mod_segments, device, active_model=active_model)
 
 
 def _offload_kv_tensor(tensor, kv_pool, slot_key, device):
@@ -529,6 +554,28 @@ def _offload_kv_tensor(tensor, kv_pool, slot_key, device):
     return tensor.to("cpu", non_blocking=False)
 
 
+def _fold_prefix_acc(prefix_acc, p, q_src, k_gpu, v_gpu, device, offload_prefix):
+    """Fold one (k_gpu, v_gpu) chunk into prefix chunk p's exact online-softmax LSE, keeping GPU peak to 1 prefix chunk."""
+    q_gpu = q_src.to(device, non_blocking=True) if offload_prefix else q_src
+    o_j, lse_j = _sdpa_with_lse(q_gpu, k_gpu, v_gpu)
+    if offload_prefix:
+        del q_gpu
+    acc_out_prev, acc_lse_prev = prefix_acc[p]
+    if offload_prefix and acc_out_prev is not None:
+        acc_out_gpu = acc_out_prev.to(device, non_blocking=True)
+        acc_lse_gpu = acc_lse_prev.to(device, non_blocking=True)
+    else:
+        acc_out_gpu = acc_out_prev
+        acc_lse_gpu = acc_lse_prev
+    acc_out_new, acc_lse_new = _merge_lse(acc_out_gpu, acc_lse_gpu, o_j, lse_j)
+    del o_j, lse_j
+    if offload_prefix:
+        prefix_acc[p] = (acc_out_new.to("cpu", non_blocking=False), acc_lse_new.to("cpu", non_blocking=False))
+        del acc_out_new, acc_lse_new
+    else:
+        prefix_acc[p] = (acc_out_new, acc_lse_new)
+
+
 def _run_window_evicting_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, window_chunks, kv_on_cpu, device, dtype, transformer_options, kv_pool=None, peak_live_tracker=None, oom_fallback_flag=None):
     """Run one DiTBlock with sliding-window KV eviction: caps live video KV to <= 2*window_chunks+1 chunks."""
     shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = block.adaln_proj(t_emb)
@@ -536,6 +583,8 @@ def _run_window_evicting_block(block, h, t_emb, mod_segments, layout, model, chu
     radius = max(0, int(window_chunks))
     ring_size = 2 * radius + 1
     prefetch_stream = kv_pool.prefetch_stream if (kv_on_cpu and kv_pool is not None) else None
+    # Offload prefix Q and fp32 accumulators to CPU when kv_on_cpu or multiple large prefix chunks (e.g. ref_video anchor) are active.
+    offload_prefix = kv_on_cpu or (device.type == "cuda" and len(prefix_indices) > 1)
 
     # Step 1: Project prefix chunks once, keep their K/V for the layer, and start online-softmax prefix LSE.
     prefix_q = {}
@@ -547,9 +596,13 @@ def _run_window_evicting_block(block, h, t_emb, mod_segments, layout, model, chu
         try:
             q_t, k_t, v_t = _project_chunk_qkv(block, h, s_p, e_p, shift_msa, scale_msa, mod_segments, layout, model, device, dtype)
         except comfy.model_management.OOM_EXCEPTION:
-            _reclaim_comfy_vram_cache(device, 2 * 1024 * 1024 * 1024, active_model=model)
+            _reclaim_in_block_vram(device)
             q_t, k_t, v_t = _project_chunk_qkv(block, h, s_p, e_p, shift_msa, scale_msa, mod_segments, layout, model, device, dtype)
-        prefix_q[p] = q_t
+        if offload_prefix:
+            prefix_q[p] = _offload_kv_tensor(q_t, kv_pool, ("pq", p), device)
+            del q_t
+        else:
+            prefix_q[p] = q_t
         if kv_on_cpu:
             prefix_k[p] = _offload_kv_tensor(k_t, kv_pool, ("pk", p), device)
             prefix_v[p] = _offload_kv_tensor(v_t, kv_pool, ("pv", p), device)
@@ -558,15 +611,13 @@ def _run_window_evicting_block(block, h, t_emb, mod_segments, layout, model, chu
             prefix_k[p] = k_t
             prefix_v[p] = v_t
         prefix_acc[p] = (None, None)
-    for p in prefix_indices:
-        for p2 in prefix_indices:
-            k_p2 = prefix_k[p2].to(device, non_blocking=True) if kv_on_cpu else prefix_k[p2]
-            v_p2 = prefix_v[p2].to(device, non_blocking=True) if kv_on_cpu else prefix_v[p2]
-            o_j, lse_j = _sdpa_with_lse(prefix_q[p], k_p2, v_p2)
-            if kv_on_cpu:
-                del k_p2, v_p2
-            prefix_acc[p] = _merge_lse(prefix_acc[p][0], prefix_acc[p][1], o_j, lse_j)
-            del o_j, lse_j
+    for p2 in prefix_indices:
+        k_p2 = prefix_k[p2].to(device, non_blocking=True) if kv_on_cpu else prefix_k[p2]
+        v_p2 = prefix_v[p2].to(device, non_blocking=True) if kv_on_cpu else prefix_v[p2]
+        for p in prefix_indices:
+            _fold_prefix_acc(prefix_acc, p, prefix_q[p], k_p2, v_p2, device, offload_prefix)
+        if kv_on_cpu:
+            del k_p2, v_p2
 
     # Step 2: Slide over video chunks, projecting up to v_pos+W lazily and evicting v_pos-W immediately.
     win_q = {}
@@ -582,13 +633,11 @@ def _run_window_evicting_block(block, h, t_emb, mod_segments, layout, model, chu
             try:
                 q_t, k_t, v_t = _project_chunk_qkv(block, h, s_c, e_c, shift_msa, scale_msa, mod_segments, layout, model, device, dtype)
             except comfy.model_management.OOM_EXCEPTION:
-                _reclaim_comfy_vram_cache(device, 2 * 1024 * 1024 * 1024, active_model=model)
+                _reclaim_in_block_vram(device)
                 q_t, k_t, v_t = _project_chunk_qkv(block, h, s_c, e_c, shift_msa, scale_msa, mod_segments, layout, model, device, dtype)
             # Fold hot GPU (k_t, v_t) into every prefix chunk before offloading/evicting — zero extra PCIe copies.
             for p in prefix_indices:
-                o_j, lse_j = _sdpa_with_lse(prefix_q[p], k_t, v_t)
-                prefix_acc[p] = _merge_lse(prefix_acc[p][0], prefix_acc[p][1], o_j, lse_j)
-                del o_j, lse_j
+                _fold_prefix_acc(prefix_acc, p, prefix_q[p], k_t, v_t, device, offload_prefix)
             slot = next_to_project % ring_size
             if kv_on_cpu:
                 win_q[next_to_project] = _offload_kv_tensor(q_t, kv_pool, ("wq", slot), device)
@@ -617,16 +666,16 @@ def _run_window_evicting_block(block, h, t_emb, mod_segments, layout, model, chu
                 attn_out = optimized_attention(AttentionTensorContainer(q_gpu), AttentionTensorContainer(k_sel), AttentionTensorContainer(v_sel), heads, preferred_attention=block.attn.comfy_attention, mask=None, skip_reshape=True, transformer_options=transformer_options).squeeze(0)
                 del k_sel, v_sel
             except comfy.model_management.OOM_EXCEPTION:
-                # Reclaim AIMDO VBAR cache and fall back to zero-concat streamed attention without re-running FFN.
+                # Flush PyTorch slabs safely (never unmap VBAR mid-block) and finish via zero-concat streamed attention.
                 if oom_fallback_flag is not None:
                     oom_fallback_flag[0] = True
-                _reclaim_comfy_vram_cache(device, 2 * 1024 * 1024 * 1024, active_model=model)
+                _reclaim_in_block_vram(device)
                 attn_out = _streamed_exact_attention(q_gpu, k_list, v_list, list(range(len(k_list))), device, dtype, prefetch_stream=None)
         else:
             try:
                 attn_out = _streamed_exact_attention(q_gpu, k_list, v_list, list(range(len(k_list))), device, dtype, prefetch_stream=prefetch_stream)
             except comfy.model_management.OOM_EXCEPTION:
-                _reclaim_comfy_vram_cache(device, 2 * 1024 * 1024 * 1024, active_model=model)
+                _reclaim_in_block_vram(device)
                 attn_out = _streamed_exact_attention(q_gpu, k_list, v_list, list(range(len(k_list))), device, dtype, prefetch_stream=None)
         del q_gpu
         _finish_chunk_ffn(block, h, s_v, e_v, attn_out, gate_msa, shift_mlp, scale_mlp, gate_mlp, mod_segments, device, active_model=model)
@@ -641,8 +690,9 @@ def _run_window_evicting_block(block, h, t_emb, mod_segments, layout, model, chu
     # Step 3: Finalize prefix chunks from their exact online-softmax LSE over all prefix + video chunks.
     for p in prefix_indices:
         s_p, e_p = chunks[p]
-        acc_out, _ = prefix_acc[p]
-        attn_out = acc_out.to(dtype).squeeze(0).transpose(0, 1).contiguous().reshape(e_p - s_p, -1)
+        acc_out, _ = prefix_acc.pop(p)
+        attn_out = acc_out.to(device=device, dtype=dtype).squeeze(0).transpose(0, 1).contiguous().reshape(e_p - s_p, -1)
+        del acc_out
         _finish_chunk_ffn(block, h, s_p, e_p, attn_out, gate_msa, shift_mlp, scale_mlp, gate_mlp, mod_segments, device, active_model=model)
         del attn_out
     del prefix_q, prefix_k, prefix_v, prefix_acc, win_q, win_k, win_v
@@ -664,7 +714,7 @@ def _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, pre
         try:
             q_t, k_t, v_t = _project_chunk_qkv(block, h, s, e, shift_msa, scale_msa, mod_segments, layout, model, device, dtype)
         except comfy.model_management.OOM_EXCEPTION:
-            _reclaim_comfy_vram_cache(device, 2 * 1024 * 1024 * 1024, active_model=model)
+            _reclaim_in_block_vram(device)
             q_t, k_t, v_t = _project_chunk_qkv(block, h, s, e, shift_msa, scale_msa, mod_segments, layout, model, device, dtype)
         if kv_on_cpu:
             q_chunks.append(_offload_kv_tensor(q_t, kv_pool, ("fq", idx), device))
@@ -690,7 +740,7 @@ def _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, pre
             v_all_gpu = None
             if oom_fallback_flag is not None:
                 oom_fallback_flag[0] = True
-            _reclaim_comfy_vram_cache(device, 2 * 1024 * 1024 * 1024, active_model=model)
+            _reclaim_in_block_vram(device)
 
     # Pass 2: chunked exact full attention + out_proj + chunked MLP -> update h[s:e].
     all_indices = list(range(len(chunks)))
@@ -701,13 +751,13 @@ def _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, pre
             try:
                 attn_out = optimized_attention(AttentionTensorContainer(q_gpu), AttentionTensorContainer(k_all_gpu), AttentionTensorContainer(v_all_gpu), heads, preferred_attention=block.attn.comfy_attention, mask=None, skip_reshape=True, transformer_options=transformer_options).squeeze(0)
             except comfy.model_management.OOM_EXCEPTION:
-                _reclaim_comfy_vram_cache(device, 2 * 1024 * 1024 * 1024, active_model=model)
+                _reclaim_in_block_vram(device)
                 attn_out = optimized_attention(AttentionTensorContainer(q_gpu), AttentionTensorContainer(k_all_gpu), AttentionTensorContainer(v_all_gpu), heads, preferred_attention=block.attn.comfy_attention, mask=None, skip_reshape=True, transformer_options=transformer_options).squeeze(0)
         else:
             try:
                 attn_out = _streamed_exact_attention(q_gpu, k_chunks, v_chunks, all_indices, device, dtype, prefetch_stream=prefetch_stream)
             except comfy.model_management.OOM_EXCEPTION:
-                _reclaim_comfy_vram_cache(device, 2 * 1024 * 1024 * 1024, active_model=model)
+                _reclaim_in_block_vram(device)
                 attn_out = _streamed_exact_attention(q_gpu, k_chunks, v_chunks, all_indices, device, dtype, prefetch_stream=None)
         del q_gpu
         _finish_chunk_ffn(block, h, s, e, attn_out, gate_msa, shift_mlp, scale_mlp, gate_mlp, mod_segments, device, active_model=model)
@@ -899,11 +949,11 @@ class LayerMajorH3Wrapper:
                 self._emit_preview_phase(f"Layer 1/{total_layers}{pass_tag} · {len(video_indices)} chunks ({kv_label})")
         for i, block in enumerate(model.blocks):
             layer_t0 = time.perf_counter()
-            # Keep AIMDO DynamicVRAM from filling VRAM past our per-layer working set (past blocks are unneeded).
+            # Flush PyTorch slabs and stale non-active models when free VRAM tightens (never unpin active VBAR casts mid-prefetch).
             if device.type == "cuda":
                 layer_need = cpu_kv_layer_need if kv_on_cpu else gpu_kv_layer_need
                 if comfy.model_management.get_free_memory(device) < layer_need:
-                    _reclaim_comfy_vram_cache(device, layer_need, active_model=model)
+                    _reclaim_comfy_vram_cache(device, layer_need, active_model=model, allow_vbar_cleanup=False)
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
             transformer_options["block_index"] = i
             oom_fallback_flag = [False]

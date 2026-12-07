@@ -430,6 +430,57 @@ class LayerMajorH3Test(unittest.TestCase):
         tol = 2e-2 if dtype == torch.bfloat16 else 1e-4
         self.assertLess((h_rec - h_ref).abs().max().item(), tol)
 
+    def test_finish_chunk_ffn_oom_splits_without_vbar_cleanup_and_multi_prefix_offload(self):
+        """Mid-block _finish_chunk_ffn OOM splits token slices without calling cleanup_vbar_casts(), and multi-prefix offload matches exact reference."""
+        import comfy.model_management as mm
+        lm = _load_module()
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        torch.manual_seed(23)
+        model = _tiny_h3_model(device, dtype)
+        # Large text prefix (20 tokens) + 12 video frames so prefix splits into multiple prefix chunks (>1 like ref_video).
+        layout = h3_model.PackedLayout(20, 12, 4, 4, 12)
+        t_emb = model._time_embedding([0.5], device, dtype)
+        mod_segments = [(a, b, h3_model.SEG_TAG[kind]) for a, b, kind in layout.segments]
+        chunks, prefix_indices, video_indices = lm._build_token_chunks(layout, 12, 4, 4, 5)
+        self.assertGreater(len(prefix_indices), 1)
+        h_init = torch.randn((layout.seq_len, model.hidden_size), device=device, dtype=dtype)
+
+        block = model.blocks[0]
+        vbar_cleanup_calls = [0]
+        orig_cleanup = getattr(mm, "cleanup_vbar_casts", None)
+
+        def _counting_cleanup():
+            vbar_cleanup_calls[0] += 1
+
+        with torch.no_grad():
+            h_ref = lm._run_chunked_block(block, h_init.clone(), t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, "window", 1, False, device, dtype, {})
+            # Simulate OOM whenever block.mlp receives a full chunk (> half size) to force recursive token-slice split.
+            orig_mlp = block.mlp
+            max_tok = max(e - s for s, e in chunks)
+            oom_triggered = [0]
+
+            class _OomOnFullChunkMlp(torch.nn.Module):
+                def forward(self, x):
+                    if x.shape[0] >= max_tok:
+                        oom_triggered[0] += 1
+                        raise mm.OOM_EXCEPTION("simulated MLP OOM on full chunk")
+                    return orig_mlp(x)
+
+            try:
+                mm.cleanup_vbar_casts = _counting_cleanup
+                block.mlp = _OomOnFullChunkMlp()
+                h_split = lm._run_chunked_block(block, h_init.clone(), t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, "window", 1, True, device, dtype, {})
+            finally:
+                block.mlp = orig_mlp
+                if orig_cleanup is not None:
+                    mm.cleanup_vbar_casts = orig_cleanup
+
+        self.assertGreater(oom_triggered[0], 0)
+        self.assertEqual(vbar_cleanup_calls[0], 0)
+        tol = 2e-2 if dtype == torch.bfloat16 else 1e-4
+        self.assertLess((h_split - h_ref).abs().max().item(), tol)
+
 
 if __name__ == "__main__":
     unittest.main()

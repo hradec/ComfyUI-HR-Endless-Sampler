@@ -7607,6 +7607,20 @@ Changes:
   - `_run_window_evicting_block()`, `_run_chunked_block()`, `_finish_chunk_ffn()`, `_forward_layer_major()`: in-place per-chunk OOM recovery (never double-applying FFN onto `h[s:e]`) with automatic fallback to `CPU-stream KV` for remaining layers, plus `_offload_kv_tensor()` fixing `kv_on_cpu=True` when `kv_pool is None`.
 - `tests/test_layer_major_h3.py`: added `test_gpu_kv_oom_recovers_in_place_without_double_ffn` (9/9 CUDA/Python tests).
 
+## 2026-12-07 — Fix SIGABRT crash (`CUDAMallocAsyncAllocator`) from mid-block VBAR cleanup + offload multi-prefix (`ref_video`) Q/LSE
+
+Root cause on `.100` (`03:50:39`, `ref_video anchor` run):
+- `_run_window_evicting_block` kept every prefix chunk's Q (`prefix_q[p]`) and fp32 accumulator (`prefix_acc[p]`) resident on GPU simultaneously; with `ref_video` anchor adding multiple large prefix chunks, `block.mlp(h2_c)` in `_finish_chunk_ffn` hit OOM.
+- The mid-block `except OOM_EXCEPTION:` handler called `_reclaim_comfy_vram_cache()`, running `comfy.model_management.cleanup_vbar_casts()` and `patcher.partially_unload()` while `prefetch_queue` and the active block still held live VBAR/cudaMallocAsync tensors — triggering `c10::AcceleratorError: CUDA error: invalid argument` inside `CUDAMallocAsyncAllocator.cpp:206 free_impl` during `c10::TensorImpl::~TensorImpl()` -> `std::terminate()` -> `SIGABRT` killing ComfyUI.
+
+Changes:
+- `python/layer_major_h3.py`:
+  - Added `_reclaim_in_block_vram(device)` (only `torch.cuda.synchronize(device)` + `soft_empty_cache()`, never unpinning/unmapping AIMDO VBAR mid-block) and gated `_reclaim_comfy_vram_cache(..., allow_vbar_cleanup=...)` so `cleanup_vbar_casts()` + active-model `partially_unload()` ONLY run at forward-pass entry before `make_prefetch_queue()` starts, and NEVER while a `prefetch_queue` or DiT block is active.
+  - `_finish_chunk_ffn()`: clears `x_c`/`h2_c`, runs `_reclaim_in_block_vram(device)`, and recursively splits `[s:e]` into exact half-slices on OOM (halving peak MLP VRAM with zero VBAR unmapping).
+  - `_run_window_evicting_block()` + `_fold_prefix_acc()`: offloads `prefix_q` and fp32 `prefix_acc` to CPU when `kv_on_cpu` or `len(prefix_indices) > 1` on CUDA so `ref_video` anchor holds at most 1 prefix chunk in VRAM at a time.
+- `tests/test_layer_major_h3.py`: added `test_finish_chunk_ffn_oom_splits_without_vbar_cleanup_and_multi_prefix_offload` (10/10 CUDA/Python tests).
+
+
 
 
 
