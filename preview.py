@@ -1336,9 +1336,20 @@ class _AccumulatedPreviewWrapper:
         return merged
 
     def __call__(self, executor, noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes):
+        standalone_execution = None
         chunk = self.current_chunk
         if chunk is None:
-            return executor(noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes=latent_shapes)
+            # Standalone ComfyUI samplers (e.g. SamplerCustomAdvanced with HR Endless Chunk per Layer Patch)
+            # do not call begin_preview_execution(), so auto-open a single-video preview session from the latent.
+            sample_source = latent_image if isinstance(latent_image, torch.Tensor) else noise
+            video_probe = _packed_video(sample_source, latent_shapes) if isinstance(sample_source, torch.Tensor) else None
+            if video_probe is None or video_probe.ndim != 5 or int(video_probe.shape[2]) <= 0:
+                return executor(noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes=latent_shapes)
+            total_frames = sum(FRAME_PER_TOKEN[pos % len(FRAME_PER_TOKEN)] for pos in range(int(video_probe.shape[2])))
+            end_frame = max(0, total_frames - 1)
+            standalone_execution = self.begin([{"chunk": 1, "start": 0, "end": end_frame}])
+            self.set_chunk(standalone_execution, 0, sampled_start=0, sampled_end=end_frame, output_start=0, output_end=end_frame, trim_steps=0)
+            chunk = self.current_chunk
 
         model_patcher = executor.class_obj.model_patcher
         latent_format = model_patcher.model.latent_format
@@ -1507,6 +1518,8 @@ class _AccumulatedPreviewWrapper:
             return executor(noise, latent_image, sampler, sigmas, denoise_mask, preview_callback, disable_pbar, seed, latent_shapes=latent_shapes)
         finally:
             encoder.close()
+            if standalone_execution is not None:
+                self.finish(standalone_execution)
 
 
 class HREndlessSamplerPreview(io.ComfyNode):

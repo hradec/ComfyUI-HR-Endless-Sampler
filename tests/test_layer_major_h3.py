@@ -182,6 +182,87 @@ class LayerMajorH3Test(unittest.TestCase):
             self.assertEqual(full_wrapper(fake, video_x, timestep, context, {}), "passthrough")
             self.assertTrue(fake.fallback_called)
 
+    def test_standalone_preview_auto_session_and_layer_phase_updates(self):
+        """Standalone sampler runs emit full HR Endless Preview events plus live per-layer phase updates."""
+        mod = _load_module()
+        pkg = os.path.basename(PLUGIN_ROOT)
+        preview_mod = importlib.import_module("%s.preview" % pkg)
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        model = _tiny_h3_model(device, dtype, pdd_steps=1)
+
+        sent_events = []
+        original_send = preview_mod._send
+        preview_mod._send = lambda payload: sent_events.append(dict(payload))
+        try:
+            preview_wrapper = preview_mod._AccumulatedPreviewWrapper("preview-99", max_resolution=64, quality=75, fps=24.0, frame_stride=1, tiny_vae="none")
+            layer_wrapper = mod.LayerMajorH3Wrapper(chunk_frames=9, attention_scope="full", kv_storage="cpu", offload_hidden="cpu")
+            bridge = mod._PreviewBridgeWrapper(layer_wrapper)
+
+            class _FakeLatentFormat:
+                latent_rgb_factors = [[0.1, 0.1, 0.1]] * 24
+
+            class _FakeModelPatcher:
+                class model:
+                    latent_format = _FakeLatentFormat()
+
+                def get_wrappers(self, wrapper_type, key=None):
+                    if wrapper_type == comfy.patcher_extension.WrappersMP.OUTER_SAMPLE and key == preview_mod.PREVIEW_WRAPPER_KEY:
+                        return [preview_wrapper]
+                    return []
+
+            class _FakeGuider:
+                model_patcher = _FakeModelPatcher()
+
+            video_x = torch.randn((1, 24, 6, 4, 4), device=device, dtype=dtype)
+            audio_x = torch.randn((1, 32, 2, 10), device=device, dtype=dtype)
+            context = torch.randn((1, 6, 128), device=device, dtype=dtype)
+            sigmas = torch.tensor([0.9, 0.5, 0.0], device=device, dtype=torch.float32)
+
+            class _InnerSamplerExecutor:
+                class_obj = _FakeGuider()
+
+                def __call__(self, noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes=None):
+                    with torch.inference_mode():
+                        layer_wrapper(_FakeExecutor(model), [video_x, audio_x], torch.tensor([900.0], device=device), context, {})
+                    callback(0, video_x, video_x, 2)
+                    return video_x
+
+            class _BridgeExecutor:
+                class_obj = _FakeGuider()
+
+                def __call__(self, *args, **kwargs):
+                    return preview_wrapper(_InnerSamplerExecutor(), *args, **kwargs)
+
+            # Standalone run: current_chunk is None -> preview auto-opens, streams frames + layer phases, and closes.
+            out = bridge(_BridgeExecutor(), video_x, video_x, None, sigmas, None, None, True, 0, latent_shapes=None)
+            self.assertEqual(tuple(out.shape), tuple(video_x.shape))
+            self.assertEqual(layer_wrapper._active_preview_wrappers, ())
+            self.assertIsNone(preview_wrapper.current_chunk)
+            actions = [event.get("action") for event in sent_events]
+            self.assertIn("reset", actions)
+            self.assertIn("sample_start", actions)
+            self.assertIn("phase", actions)
+            self.assertIn("progress", actions)
+            self.assertIn("chunk", actions)
+            self.assertIn("complete", actions)
+            phase_labels = [event.get("phase") for event in sent_events if event.get("action") == "phase"]
+            self.assertTrue(any("Layer 1/2" in label for label in phase_labels), phase_labels)
+            self.assertTrue(any("Layer 2/2" in label for label in phase_labels), phase_labels)
+
+            # Managed run (HREndlessSampler already owns current_chunk): standalone auto-close must NOT fire.
+            sent_events.clear()
+            exec_id = preview_wrapper.begin([{"chunk": 1, "start": 0, "end": 20}, {"chunk": 2, "start": 21, "end": 41}])
+            preview_wrapper.set_chunk(exec_id, 0, 0, 20, 0, 20, 0)
+            sent_events.clear()
+            bridge(_BridgeExecutor(), video_x, video_x, None, sigmas, None, None, True, 0, latent_shapes=None)
+            managed_actions = [event.get("action") for event in sent_events]
+            self.assertNotIn("reset", managed_actions)
+            self.assertNotIn("complete", managed_actions)
+            self.assertIsNotNone(preview_wrapper.current_chunk)
+        finally:
+            preview_mod._send = original_send
+
 
 if __name__ == "__main__":
     unittest.main()

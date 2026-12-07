@@ -7561,6 +7561,15 @@ Changes:
 - `__init__.py`: registered `HREndlessChunkPerLayerPatch` with display name `"HR Endless Chunk per Layer Patch"`.
 - `tests/test_layer_major_h3.py`: added unit tests verifying exact mathematical equivalence vs stock unchunked `MiniMaxH3Model._forward` on CUDA/CPU across GPU KV, CPU-streamed online-softmax LSE KV, `ref_video` + `denoise_mask`, PDD multi-head checkpoints, `window` scope, and non-H3 passthrough.
 
+## 2026-12-06 — Enable `HR Endless Sampler Preview` hooks for standalone samplers & `HR Endless Chunk per Layer Patch`
+
+When using `HR Endless Sampler Preview` with a standalone ComfyUI sampler (such as `SamplerCustomAdvanced` + `HR Endless Chunk per Layer Patch`), `current_chunk` remained `None`, so `_AccumulatedPreviewWrapper.__call__` bypassed preview emission.
+
+Changes:
+- `preview.py`: updated `_AccumulatedPreviewWrapper.__call__` to auto-open a single-video preview session (`begin`, `set_chunk`, `finish`) from the video latent's H3 frame count whenever `current_chunk is None`, enabling live Tiny VAE / Latent2RGB WebP previews, step ETA, and sigma/delta graphs in either node wiring order while staying dormant whenever `HREndlessSampler` already owns the session.
+- `python/layer_major_h3.py`: added `_PreviewBridgeWrapper` on `WrappersMP.OUTER_SAMPLE` to discover any attached `HREndlessSamplerPreview` wrappers and emit live per-layer `set_phase` progress (`Layer i/N · M chunks (GPU|CPU-stream KV)`) during `_forward_layer_major`.
+- `tests/test_layer_major_h3.py`: added `test_standalone_preview_auto_session_and_layer_phase_updates`.
+
 
 
 

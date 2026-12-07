@@ -23,6 +23,8 @@ from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_atte
 # Default ~4 GiB GPU workspace headroom used only when kv_storage or offload_hidden is "auto".
 _AUTO_VRAM_HEADROOM_BYTES = 4 * 1024 * 1024 * 1024
 _WRAPPER_KEY = "hr_endless_chunk_per_layer_patch"
+_PREVIEW_BRIDGE_KEY = "hr_endless_chunk_per_layer_preview"
+_PREVIEW_WRAPPER_KEY = "hr_endless_sampler_preview"
 
 
 def _latent_frames_for_video_frames(latent_t, chunk_frames):
@@ -403,6 +405,17 @@ class LayerMajorH3Wrapper:
         self.kv_storage = str(kv_storage)
         self.offload_hidden = str(offload_hidden)
         self._logged_once = False
+        self._active_preview_wrappers = ()
+
+    def _emit_preview_phase(self, phase):
+        """Forward a live layer-progress phase label to any attached HR Endless Sampler Preview wrappers."""
+        for preview_wrapper in self._active_preview_wrappers:
+            execution_id = getattr(preview_wrapper, "execution_id", 0)
+            if not execution_id:
+                continue
+            current_chunk = getattr(preview_wrapper, "current_chunk", None)
+            chunk_idx = current_chunk.get("index") if isinstance(current_chunk, dict) else None
+            preview_wrapper.set_phase(execution_id, phase, chunk=chunk_idx)
 
     def __call__(self, executor, *args, **kwargs):
         """Intercept MiniMaxH3Model._forward and execute DiT blocks layer-major."""
@@ -499,9 +512,13 @@ class LayerMajorH3Wrapper:
 
         # Preserve ComfyUI's native per-block async prefetch queue across all DiT layers.
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(model.blocks), device, transformer_options)
+        total_layers = len(model.blocks)
+        kv_label = "CPU-stream KV" if kv_on_cpu else "GPU KV"
         for i, block in enumerate(model.blocks):
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
             transformer_options["block_index"] = i
+            if self._active_preview_wrappers:
+                self._emit_preview_phase(f"Layer {i + 1}/{total_layers} · {len(video_indices)} chunks ({kv_label})")
             h = _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, self.attention_scope, self.window_chunks, kv_on_cpu, device, dtype, transformer_options)
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
 
@@ -517,6 +534,30 @@ class LayerMajorH3Wrapper:
         video_out = video_out[:, :, :orig_t, :orig_h, :orig_w]
         audio_out = h3_model.unpack_audio(a)
         return [-video_out.to(video_x.dtype), -audio_out.to(audio_x.dtype)]
+
+
+class _PreviewBridgeWrapper:
+    """OUTER_SAMPLE bridge connecting attached HR Endless Sampler Preview wrappers to LayerMajorH3Wrapper."""
+
+    def __init__(self, layer_wrapper):
+        """Bind the DIFFUSION_MODEL layer-major wrapper that will emit per-layer phase updates."""
+        self.layer_wrapper = layer_wrapper
+
+    def __call__(self, executor, *args, **kwargs):
+        """Discover any attached preview wrappers on model_patcher for the duration of this sample call."""
+        guider = getattr(executor, "class_obj", None)
+        model_patcher = getattr(guider, "model_patcher", None)
+        wrappers = ()
+        if model_patcher is not None and hasattr(model_patcher, "get_wrappers"):
+            found = model_patcher.get_wrappers(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, _PREVIEW_WRAPPER_KEY)
+            if found:
+                wrappers = tuple(found)
+        previous = self.layer_wrapper._active_preview_wrappers
+        self.layer_wrapper._active_preview_wrappers = wrappers
+        try:
+            return executor(*args, **kwargs)
+        finally:
+            self.layer_wrapper._active_preview_wrappers = previous
 
 
 class HREndlessChunkPerLayerPatch:
@@ -542,9 +583,12 @@ class HREndlessChunkPerLayerPatch:
     DESCRIPTION = "Patches a MiniMax H3 model to execute DiT blocks layer-major across temporal chunks while retaining only one layer's KV cache at a time. Works with any ComfyUI sampler, sigma schedule (including Regenerate-2K), LoRA, and Ref2VA conditioning with zero prompt slicing."
 
     def patch(self, model, chunk_frames=61, attention_scope="full", window_chunks=1, kv_storage="auto", offload_hidden="auto"):
-        """Clone the ModelPatcher and attach the layer-major DIFFUSION_MODEL wrapper."""
+        """Clone the ModelPatcher and attach the layer-major DIFFUSION_MODEL and preview-bridge wrappers."""
         patched = model.clone()
         wrapper = LayerMajorH3Wrapper(chunk_frames=chunk_frames, attention_scope=attention_scope, window_chunks=window_chunks, kv_storage=kv_storage, offload_hidden=offload_hidden)
+        bridge = _PreviewBridgeWrapper(wrapper)
         patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, _WRAPPER_KEY)
         patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, _WRAPPER_KEY, wrapper)
+        patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, _PREVIEW_BRIDGE_KEY)
+        patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, _PREVIEW_BRIDGE_KEY, bridge)
         return (patched,)
