@@ -7593,6 +7593,20 @@ Changes:
 - `python/layer_major_h3.py`: added `_reclaim_comfy_vram_cache()` called by `_resolve_storage_modes()` when `kv_storage` or `offload_hidden` is `"auto"`. Flushes unused PyTorch CUDA slabs (`soft_empty_cache()`), evicts stale non-active models (`free_memory(..., keep_loaded=...)`), and evicts cached AIMDO DynamicVRAM blocks (`partially_unload`) from dynamic patchers without detaching the running `MiniMaxH3` model — preventing Step 2+ from flipping to `CPU-stream KV` after Step 1 fills DynamicVRAM cache to 98%.
 - `tests/test_layer_major_h3.py`: added `test_auto_storage_reclaims_dynamic_vram_cache_between_steps`.
 
+## 2026-12-06 — Per-layer AIMDO VBAR cleanup, in-place LSE merge, headroom-gated async prefetch, and OOM-safe fallback
+
+Root cause of Step 2 OOM (`Currently allocated: 7.18 GiB, Requested: 348.84 MiB, Free: 9.12 MiB` at `_streamed_exact_attention:267`):
+- AIMDO VBAR held `~8.8 GiB` of past DiT blocks while `prefetch_stream` double-buffering allocated a second CUDA stream pool (`+698 MiB` concurrent K/V) and `_merge_lse` allocated out-of-place fp32 temporaries (`+1.4 GiB`).
+- `_reclaim_comfy_vram_cache` only ran once at forward entry and didn't call `comfy.model_management.cleanup_vbar_casts()` to unpin completed VBAR casts before `partially_unload`, so AIMDO refilled VRAM to 99% mid-step.
+
+Changes:
+- `python/layer_major_h3.py`:
+  - `_reclaim_comfy_vram_cache()`: calls `comfy.model_management.cleanup_vbar_casts()` first to unpin completed VBAR casts, evicts stale dynamic models before active-model past blocks, and runs before every layer when free VRAM drops below the layer working set.
+  - `_merge_lse()`: in-place `mul_` + `addcmul_` on `acc_out` (saves `~1.4 GiB` fp32 peak per chunk).
+  - `_streamed_exact_attention()`: gates `prefetch_stream` double-buffering on `free_vram >= 4 * pair_bytes` and catches `OOM_EXCEPTION` to flush VBAR + retry single-buffered.
+  - `_run_window_evicting_block()`, `_run_chunked_block()`, `_finish_chunk_ffn()`, `_forward_layer_major()`: in-place per-chunk OOM recovery (never double-applying FFN onto `h[s:e]`) with automatic fallback to `CPU-stream KV` for remaining layers, plus `_offload_kv_tensor()` fixing `kv_on_cpu=True` when `kv_pool is None`.
+- `tests/test_layer_major_h3.py`: added `test_gpu_kv_oom_recovers_in_place_without_double_ffn` (9/9 CUDA/Python tests).
+
 
 
 

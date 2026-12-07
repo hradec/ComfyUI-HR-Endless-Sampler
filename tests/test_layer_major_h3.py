@@ -398,6 +398,38 @@ class LayerMajorH3Test(unittest.TestCase):
             mm.free_memory = orig_free_mem
             mm.current_loaded_models = orig_loaded
 
+    def test_gpu_kv_oom_recovers_in_place_without_double_ffn(self):
+        """A simulated OOM on GPU KV concat reclaims VBAR cache, finishes via streamed attention, and matches reference."""
+        import comfy.model_management as mm
+        lm = _load_module()
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        torch.manual_seed(19)
+        model = _tiny_h3_model(device, dtype)
+        layout = h3_model.PackedLayout(5, 12, 4, 4, 12)
+        t_emb = model._time_embedding([0.5], device, dtype)
+        mod_segments = [(a, b, h3_model.SEG_TAG[kind]) for a, b, kind in layout.segments]
+        chunks, prefix_indices, video_indices = lm._build_token_chunks(layout, 12, 4, 4, 5)
+        h_init = torch.randn((layout.seq_len, model.hidden_size), device=device, dtype=dtype)
+
+        with torch.no_grad():
+            h_ref = lm._run_chunked_block(model.blocks[0], h_init.clone(), t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, "window", 1, False, device, dtype, {})
+            orig_opt_attn = lm.optimized_attention
+            oom_flag = [False]
+
+            def _oom_once(*args, **kwargs):
+                raise mm.OOM_EXCEPTION("simulated GPU KV OOM")
+
+            try:
+                lm.optimized_attention = _oom_once
+                h_rec = lm._run_chunked_block(model.blocks[0], h_init.clone(), t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, "window", 1, False, device, dtype, {}, oom_fallback_flag=oom_flag)
+            finally:
+                lm.optimized_attention = orig_opt_attn
+
+        self.assertTrue(oom_flag[0])
+        tol = 2e-2 if dtype == torch.bfloat16 else 1e-4
+        self.assertLess((h_rec - h_ref).abs().max().item(), tol)
+
 
 if __name__ == "__main__":
     unittest.main()
