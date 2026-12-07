@@ -7,6 +7,7 @@ all layers; a future GPU cache can trade VRAM for reduced transfer overhead.
 The caller owns prompt encoding, output decoding and the supplied TaoMate LoRA.
 """
 
+import contextlib
 import copy
 import math
 import logging
@@ -35,7 +36,7 @@ from .taomate_upstream.denoise_schedule import select_time_shift_sigmas, DISTILL
 # Experiment: False restores upstream condition-only attention.
 TOGGLE_TAOMATE_DIVERGENCY_CONDITION_ATTENDS_CURRENT_AV = True
 # Experiment: True restores prompt/reference movement at five-second boundaries.
-TOGGLE_TAOMATE_DIVERGENCY_MOVE_PROMPT_REFERENCES = False
+TOGGLE_TAOMATE_DIVERGENCY_MOVE_PROMPT_REFERENCES = True
 # Experiment: use near-equal phases while never ending a phase on H3's
 # singleton temporal token. False keeps the upstream tail cadence.
 TOGGLE_TAOMATE_EQUAL_SUB_CHUNKS = False
@@ -43,6 +44,9 @@ TOGGLE_TAOMATE_EQUAL_SUB_CHUNKS = False
 TOGGLE_TAOMATE_DIVERGENCY_AUDIO_FIRST = True
 # Retry one teacher-audio take when its decoded speech misses the chunk dialogue.
 TOGGLE_TAOMATE_DIVERGENCY_AUDIO_TRANSCRIPT_RETRY = True
+# How many extra takes the teacher may be asked for per chunk. Each one re-groups the
+# dialogue further before it is sampled, and the last take is always accepted.
+TAOMATE_AUDIO_TAKE_RETRIES = 2
 # Deprecated test compatibility switch; node input selects the runtime codec.
 TOGGLE_TAOMATE_DIVERGENCY_COMPRESS_KV = True
 # NVIDIA CUDA experiment: transfer compressed bytes, decode and unshuffle on GPU.
@@ -353,6 +357,65 @@ class QuantizedKV:
 
 
 TEACHER_KV_RECORD_FORMAT = 1
+
+# Which SDPA kernel the H3 attention calls, and only those. "auto" leaves PyTorch's own
+# per-call choice alone (flash / memory-efficient / math, decided from dtype, shape and free
+# memory), which is what every render did before this setting existed. Any other value pins
+# the kernel for the plugin's attention calls, so the torch modules in the same render
+# (Qwen, the VAEs) keep whatever ComfyUI chose for them. Pinning exists because a take can
+# only be compared with another take when the same kernel produced both.
+TAOMATE_ATTENTION_BACKENDS = {
+    "flash attention": "FLASH_ATTENTION",
+    "memory-efficient attention": "EFFICIENT_ATTENTION",
+    "math": "MATH",
+    "cudnn attention": "CUDNN_ATTENTION",
+}
+TAOMATE_ATTENTION_BACKEND = "auto"
+
+
+def set_attention_backend(backend):
+    """Pin the H3 attention kernel for this render, or leave PyTorch's choice alone."""
+    global TAOMATE_ATTENTION_BACKEND
+    name = str(backend if backend is not None else "auto").strip().casefold()
+    if name in ("auto", "automatic", "default"):
+        TAOMATE_ATTENTION_BACKEND = "auto"
+        return TAOMATE_ATTENTION_BACKEND
+    if name not in TAOMATE_ATTENTION_BACKENDS:
+        raise ValueError("unknown attention backend %r; use auto or one of %s" % (backend, ", ".join(TAOMATE_ATTENTION_BACKENDS)))
+    TAOMATE_ATTENTION_BACKEND = name
+    return TAOMATE_ATTENTION_BACKEND
+
+
+def attention_backend_report():
+    """Name the H3 attention kernel setting and which SDPA kernels this build offers."""
+    available = []
+    for label, probe_name in (
+        ("flash attention", "flash_sdp_enabled"),
+        ("memory-efficient attention", "mem_efficient_sdp_enabled"),
+        ("math", "math_sdp_enabled"),
+        ("cudnn attention", "cudnn_sdp_enabled"),
+    ):
+        probe = getattr(torch.backends.cuda, probe_name, None)
+        if probe is None:
+            continue
+        try:
+            available.append("%s %s" % (label, "enabled" if probe() else "disabled"))
+        except (RuntimeError, TypeError):
+            continue
+    offer = ", ".join(available) if available else "no SDPA probe in this build"
+    if TAOMATE_ATTENTION_BACKEND == "auto":
+        return "TaoMate H3 attention: auto, PyTorch chooses per call; this build reports %s" % offer
+    return "TaoMate H3 attention: pinned to %s for H3 calls only; this build reports %s" % (TAOMATE_ATTENTION_BACKEND, offer)
+
+
+def _attention_kernel_context():
+    """Return the SDPA kernel context for one H3 attention call, or a no-op context."""
+    if TAOMATE_ATTENTION_BACKEND == "auto":
+        return contextlib.nullcontext()
+    member = getattr(torch.nn.attention.SDPBackend, TAOMATE_ATTENTION_BACKENDS[TAOMATE_ATTENTION_BACKEND], None)
+    if member is None:
+        raise ValueError("this PyTorch build has no SDPBackend.%s, so %s cannot be pinned" % (TAOMATE_ATTENTION_BACKENDS[TAOMATE_ATTENTION_BACKEND], TAOMATE_ATTENTION_BACKEND))
+    return torch.nn.attention.sdpa_kernel([member])
 
 
 def _kv_dtype(name):
@@ -775,8 +838,13 @@ class ComfyStreamingHook(H3StreamingAttentionHook):
 
     @staticmethod
     def sdpa(query, key, value, softmax_scale, causal=False, num_splits=1):
-        """Translate upstream NHD attention arguments to PyTorch SDPA."""
-        return F.scaled_dot_product_attention(query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), scale=softmax_scale, is_causal=causal).transpose(1, 2)
+        """Translate upstream NHD attention arguments to PyTorch SDPA.
+
+        PyTorch picks flash / memory-efficient / math per call unless the render pinned a
+        kernel, in which case only these H3 calls see the pinned one.
+        """
+        with _attention_kernel_context():
+            return F.scaled_dot_product_attention(query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), scale=softmax_scale, is_causal=causal).transpose(1, 2)
 
     def _validate_qkv(self, layer_name, query, key, value):
         """Validate active QKV on-device while cache storage remains on CPU."""
@@ -869,19 +937,84 @@ class TaoMateStreaming:
         return plan
 
     @classmethod
-    def request_plan(cls, video_t, audio_t, chunk_frames=124, continuation_frames=39):
-        """Group bounded upstream sub-chunks into user-sized prompt/audio requests."""
+    def shot_request_boundaries(cls, video_t, shot_frames, edges):
+        """Turn the source prompt's shot starts into request boundaries on H3's token grid.
+
+        The prompt marks where each shot *starts*; a shot ends where the next one starts, and the
+        last one ends with the video, so there is never a leftover chunk and no shot is merged —
+        a short shot stays the chunk the owner asked for. Every seam is one of the plan's own
+        sub-chunk edges, so every chunk holds whole sub-chunks: a seam cut through one would leave
+        the KV policy a 1- or 2-token block where the cadence promises 34 frames.
+
+        The seam set is chosen to keep every shot's own share of the video, not each seam nearest to
+        its own mark: snapping each mark on its own lets one seam land early and the next land late,
+        which is how a shot between two longer ones loses frames at both ends until it is nearly
+        gone. The search therefore scores the squared frame error of the whole set, so a frame lost
+        from a short shot costs far more than a frame lost from a long one, and the seams settle
+        where the source's own cuts are while the longer neighbours absorb what is left over. A
+        prompt with no mark returns no boundary, which makes the whole video a single chunk.
+        """
+        total_frames = cls.frames(video_t)
+        marks = sorted({max(0, min(total_frames, int(start))) for start, _end in (shot_frames or ())})
+        seams = sorted({edge for edge in edges if 0 < edge < video_t})
+        # The video's own first frame is the first chunk's start, never a seam to place.
+        starts = [mark for mark in marks if 0 < mark < total_frames]
+        if not seams or not starts:
+            return []
+        # One seam per shot, and the last chunk ends with the video. More marks than seams can only
+        # happen on a video with fewer sub-chunks than shots, where the surplus shots share the last
+        # chunk because a chunk cannot be shorter than one sub-chunk.
+        count = min(len(starts), len(seams))
+        wanted = [starts[index] - (starts[index - 1] if index else 0) for index in range(count)]
+        wanted.append(total_frames - starts[count - 1])
+        # The seam sets ending at each candidate, with the shots whose seams are already placed paid
+        # for; the path is kept so the best set can be rebuilt.
+        best = [((cls.frames(edge) - wanted[0]) ** 2, (index,)) for index, edge in enumerate(seams)]
+        for placed in range(1, count):
+            following = []
+            for index in range(len(seams)):
+                winner = None
+                for earlier in range(index):
+                    if best[earlier] is None:
+                        continue
+                    length = cls.frames(seams[index]) - cls.frames(seams[earlier])
+                    cost = best[earlier][0] + (length - wanted[placed]) ** 2
+                    if winner is None or cost < winner[0]:
+                        winner = (cost, best[earlier][1] + (index,))
+                following.append(winner)
+            best = following
+        winner = None
+        for index in range(len(seams)):
+            if best[index] is None:
+                continue
+            cost = best[index][0] + (total_frames - cls.frames(seams[index]) - wanted[count]) ** 2
+            if winner is None or cost < winner[0]:
+                winner = (cost, best[index][1])
+        return [] if winner is None else [seams[index] for index in winner[1]]
+
+    @classmethod
+    def request_plan(cls, video_t, audio_t, chunk_frames=124, continuation_frames=39, shot_frames=None):
+        """Group bounded upstream sub-chunks into user-sized prompt/audio requests.
+
+        ``shot_frames`` switches the request lengths from ``chunk_frames`` to the source prompt's
+        own shots, which is what chunk_type "shot size" asks for.
+        """
         if isinstance(chunk_frames, bool) or int(chunk_frames) != chunk_frames or chunk_frames < 22:
             raise ValueError("TaoMate chunk_frames must be an integer of at least 22")
         chunk_frames = int(chunk_frames)
         chunk_frames -= (chunk_frames - 5) % 17
         capacity = (chunk_frames - 5) // 17 * 5
         phases = cls.plan(video_t, audio_t, continuation_frames)
+        # A shot's seam is one of this plan's own sub-chunk edges, so no chunk ever splits one.
+        limits = None if shot_frames is None else cls.shot_request_boundaries(video_t, shot_frames, [phase["video_end"] for phase in phases])
         requests = []
         phase_index = 0
         start = 0
         while start < video_t:
-            end = min(video_t, start + capacity + (2 if start == 0 else 0))
+            if limits is None:
+                end = min(video_t, start + capacity + (2 if start == 0 else 0))
+            else:
+                end = limits.pop(0) if limits else video_t
             group = []
             cursor = start
             while cursor < end:
@@ -905,7 +1038,7 @@ class TaoMateStreaming:
             start = end
         return requests
 
-    def __init__(self, kv_cache_compression=None, kv_remember=None):
+    def __init__(self, kv_cache_compression=None, kv_remember=None, audio_teacher=True):
         """Start with no retained model or render state."""
         self.cache = None
         self.caches = {}
@@ -924,6 +1057,7 @@ class TaoMateStreaming:
         self.commits = 0
         self.layer_count = 0
         self.video_shape = None
+        self.enable_audio_teacher = bool(audio_teacher)
         self.audio_teacher = None
         self.teacher_milestones = None
         self.audio_first_milestones = {}
@@ -964,8 +1098,12 @@ class TaoMateStreaming:
         logging.info("TaoMate TOGGLE_TAOMATE_DIVERGENCY_MOVE_PROMPT_REFERENCES=%s", TOGGLE_TAOMATE_DIVERGENCY_MOVE_PROMPT_REFERENCES)
         logging.info("TaoMate KV cache compression=%s", self.kv_cache_compression)
         logging.info("TaoMate TOGGLE_TAOMATE_DIVERGENCY_GPU_DECOMPRESS_KV=%s; CPU codec workers=%d", TOGGLE_TAOMATE_DIVERGENCY_GPU_DECOMPRESS_KV, TAOMATE_KV_CPU_WORKERS)
-        from .taomate_audio_teacher import Base10AudioTeacher
-        self.audio_teacher = Base10AudioTeacher(guider.model_patcher, lambda heads, head_dim, dtype: TeacherAudioKVCache(KVContract(local_heads=heads, head_dim=head_dim, dtype=dtype, device_type="cpu"), self.kv_cache_compression), ComfyStreamingHook)
+        logging.info("TaoMate audio teacher=%s", self.enable_audio_teacher)
+        if self.enable_audio_teacher:
+            from .taomate_audio_teacher import Base10AudioTeacher
+            self.audio_teacher = Base10AudioTeacher(guider.model_patcher, lambda heads, head_dim, dtype: TeacherAudioKVCache(KVContract(local_heads=heads, head_dim=head_dim, dtype=dtype, device_type="cpu"), self.kv_cache_compression), ComfyStreamingHook)
+        else:
+            self.audio_teacher = None
         # Leave other preparation wrappers in control of their own lifecycle.
         self.reuse_preparation = not guider.model_patcher.get_all_wrappers(comfy.patcher_extension.WrappersMP.PREPARE_SAMPLING)
         result = copy.copy(guider)
@@ -1316,23 +1454,27 @@ class TaoMateStreaming:
                 anchor = self.audio_teacher.audio_anchor if on_audio_candidate is not None else None
                 time_origin = self.audio_teacher.audio_time_origin if on_audio_candidate is not None else None
                 milestones = self.audio_teacher.generate(conditioning, noise[..., start:end], video.shape[-2], video.shape[-1], sigmas, video_shift, audio_shift, start, progress_callback=step_progress)
-                if on_audio_candidate is not None:
+                for _retry in range(TAOMATE_AUDIO_TAKE_RETRIES):
+                    if on_audio_candidate is None:
+                        break
                     retry_conditioning = on_audio_candidate(index, milestones[-1], previous_audio, context)
-                    if retry_conditioning is not None:
-                        # ponytail: one retry only; accepting the second take keeps
-                        # inference bounded even when Whisper is uncertain.
-                        progress.total += steps
-                        progress.refresh()
-                        if checkpoint is None:
-                            self.audio_teacher.close()
-                        else:
-                            self.audio_teacher.cache.restore_checkpoint(checkpoint)
-                        self.audio_teacher.audio_anchor = anchor
-                        self.audio_teacher.audio_time_origin = time_origin
-                        # Keep the original realization: the shorter dialogue
-                        # is the correction, while a different sample can turn
-                        # an almost-correct take into a different performance.
-                        milestones = self.audio_teacher.generate(retry_conditioning, noise[..., start:end], video.shape[-2], video.shape[-1], sigmas, video_shift, audio_shift, start, progress_callback=step_progress)
+                    if retry_conditioning is None:
+                        break
+                    # ponytail: a couple of bounded retakes, because the caller decides
+                    # whether the take matched; accepting the last one keeps inference
+                    # finite even when Whisper stays uncertain.
+                    progress.total += steps
+                    progress.refresh()
+                    if checkpoint is None:
+                        self.audio_teacher.close()
+                    else:
+                        self.audio_teacher.cache.restore_checkpoint(checkpoint)
+                    self.audio_teacher.audio_anchor = anchor
+                    self.audio_teacher.audio_time_origin = time_origin
+                    # Keep the original realization: the caller's regrouping is the
+                    # correction, while a different sample can turn an almost-correct
+                    # take into a different performance.
+                    milestones = self.audio_teacher.generate(retry_conditioning, noise[..., start:end], video.shape[-2], video.shape[-1], sigmas, video_shift, audio_shift, start, progress_callback=step_progress)
                 self.audio_first_milestones[index] = milestones
                 current_audio = milestones[-1]
                 if current_audio.shape[-1] != end - start:
@@ -1380,8 +1522,12 @@ class TaoMateStreaming:
                 anchor = self.audio_teacher.audio_anchor if on_audio_candidate is not None else None
                 time_origin = self.audio_teacher.audio_time_origin if on_audio_candidate is not None else None
                 self.teacher_milestones = self.audio_teacher.generate(positive, an[..., at:], video.shape[-2], video.shape[-1], sigmas, video_shift, audio_shift, chunk["audio_start"], progress_callback=teacher_step_progress)
-                retry_conditioning = on_audio_candidate(self.current_chunk_number - 1, self.teacher_milestones[-1]) if on_audio_candidate is not None else None
-                if retry_conditioning is not None:
+                for _retry in range(TAOMATE_AUDIO_TAKE_RETRIES):
+                    if on_audio_candidate is None:
+                        break
+                    retry_conditioning = on_audio_candidate(self.current_chunk_number - 1, self.teacher_milestones[-1])
+                    if retry_conditioning is None:
+                        break
                     progress.total += teacher_steps
                     progress.refresh()
                     if checkpoint is None:

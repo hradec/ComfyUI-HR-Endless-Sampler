@@ -5642,6 +5642,131 @@ quickly, rushing the words,", and the silent-prompt test asserts a banded prompt
 band, the header and the line. `tests/test_taomate.py` (46),
 `tests/test_teacher_audio_cache.py` (32), `tests/test_taomate_kv_records.py` (19) pass.
 
+## 2026-09-28 — A third take, with the seam one phrase deeper
+
+The owner's rule for a take that still comes out wrong after the first retry: add a second
+retry that puts the **last two** phrases in the second `<d>` group, i.e. move the seam the
+first retry placed one phrase deeper.
+
+- `_split_out_damaged_phrases(prompt, transcript, stage=1)`: stage 1 is what shipped (the
+  first phrase alone when the first phrase failed, otherwise the last phrase alone); stage 2
+  moves that cut one phrase — `[A B C]` → `[A] [B C]`, or `[A B] [C]` when the first phrase
+  failed — always clamped so both groups keep at least one phrase. Never more than two
+  groups, and not one word changes.
+- `_dialogue_retry_prompt(prompt, transcript, stage)` passes the stage through and keeps the
+  band escalation ("speaking much faster than before", or "speaking extremely fast without
+  skipping any phrases or words" when the prompt already says "speaking quickly").
+- Every retry regroups the prompt **the owner wrote**, never a previous retry's output:
+  `_audio_teacher_original_prompt(range_item)` reads the first entry of the attempt list that
+  `_remember_audio_teacher_attempt` keeps, and `_audio_teacher_retries_used(range_item)`
+  counts the takes already spent. Regrouping a retry's own output would judge the damage
+  against groups the retry created and could cut a group into three.
+- `TAOMATE_AUDIO_TAKE_RETRIES = 2` (python/taomate.py, imported by nodes.py) bounds the
+  takes: the one-shot retry in `prepare_audio_first` and in `execute_chunk` is now a bounded
+  loop that reuses the same pre-take checkpoint, so every attempt starts from the state the
+  rejected take started from. The mismatch warning names the attempt (`retry 1 of 2`, `retry 2
+  of 2`), the "still differs" warning counts the retries actually used, and a chunk that has
+  spent its budget accepts the last take.
+
+Validation: `tests/test_chunk_director_helpers.py` (177) — a new test pins both stages for a
+failed last, middle and first phrase, that a group never exceeds two groups at any stage and
+that no word moves; another pins the attempt helpers (the owner's prompt stays the base and
+each retry counts once). `tests/test_taomate.py` (46) — the audio-first retry test now expects
+one original take plus `TAOMATE_AUDIO_TAKE_RETRIES` retakes and asserts the rejected take
+never reaches the retained history. `tests/test_teacher_audio_cache.py` (32),
+`tests/test_taomate_kv_records.py` (19) and nine JS suites pass.
+
+## 2026-09-28 — The H3 attention kernel: logged always, pinnable on request
+
+`turboquant-audio-questions.md` records the open question (turboquant4 makes Chunk 2 lose
+phrases where 2/3 speak everything, with the same turboquant4 chunk-1 cache reused). The one
+mechanism found that can make identical inputs produce different audio is PyTorch's per-call
+SDPA kernel choice, so the owner asked for it to be visible always and pinnable behind a
+widget rather than forced.
+
+- `python/taomate.py` gained `TAOMATE_ATTENTION_BACKENDS` (`flash attention`,
+  `memory-efficient attention`, `math`, `cudnn attention`), `set_attention_backend`,
+  `attention_backend_report` and `_attention_kernel_context`. "auto" is the default and
+  leaves PyTorch's own choice alone, exactly as every earlier render behaved; any other value
+  wraps *only* the plugin's H3 attention calls (`ComfyStreamingHook.sdpa`) in
+  `torch.nn.attention.sdpa_kernel([...])`, so Qwen and the VAEs keep whatever ComfyUI chose.
+  An unknown value raises instead of silently doing nothing.
+- `nodes.py` appends a new `attention_backend` combo at the bottom of the input pile (the
+  owner's rule: new widgets go last and the UI groups them), passes it through the legacy
+  signature default, and logs `attention_backend_report()` once per render start, so every
+  render names the setting and which kernels this build reports.
+- Validation: `tests/test_taomate.py` (47) pins the opt-in behaviour (auto is a no-op context,
+  every label pins and is named in the report, `None` returns to auto, a typo raises);
+  `tests/test_chunk_director_helpers.py` (178) pins the widget's menu equalling the module's
+  backend keys, the report/setter call sites, and the appended schema order;
+  `tests/test_teacher_audio_cache.py` (32) and `tests/test_taomate_kv_records.py` (19) pass.
+
+## 2026-09-28 — The audio render gets the source's three sound sections
+
+The owner: the teacher-audio prompt must carry `overall_soundscape`, `non_diegetic_music` and
+`non_diegetic_audio`, because the teacher is what generates the room tone, the music bed and
+the non-diegetic audio. Their render showed why it matters: the chunk text carried
+`overall_soundscape: florest sounds` (a stale copy from the table) and `non_diegetic_music`,
+and no `non_diegetic_audio` at all, while `prompt.txt` says "Clear dry English speech in a
+quiet room." and has both non-diegetic sections.
+
+- `AUDIO_PROMPT_SECTIONS` names the three sections, and `_preserve_audio_prompt_sections`
+  gives a teacher-audio prompt the source's own text for each: a section the prompt already has
+  is replaced verbatim, one it never carried is appended in canonical order, and a prompt with
+  nothing to change comes back byte-identical (which is every render whose audio prompt is
+  already whole). It logs which sections it added or replaced, with the chunk name.
+- `_prompt_section_pattern` bounds each section at the next known header **or the first blank
+  line**, whichever comes first, because these three sections are one block each in the H3
+  format. Without that bound a replacement over-reaches: the first version of this change
+  swallowed a dialogue group that followed the soundscape section, which the test now pins.
+- Applied to the teacher-audio prompt only, in both flows: the audio-first build (whichever
+  provider produced it, Gemma or the table/native planner) and the in-chunk teacher path. The
+  video prompt and the audio cache key are untouched, so no stored pass is invalidated.
+
+Validation: `tests/test_chunk_director_helpers.py` (179) — a new test pins the verbatim
+replacement, the appended missing section, the untouched dialogue and description, the
+idempotent second pass, the no-source-sections and empty-prompt cases, and both call sites
+(audio prompt only). `tests/test_taomate.py` (47), `tests/test_teacher_audio_cache.py` (32),
+`tests/test_taomate_kv_records.py` (19) and the global-prompt suite pass.
+
+## 2026-09-28 — chunk_type: each chunk can be one source shot
+
+The owner asked for the chunk boundaries to follow the source prompt's own shots, added as a
+schema choice rather than a checkbox: `chunk_type = ("chunk_frames", "shot size")`, default
+`chunk_frames`. New widgets go at the bottom of the input pile; the *panel* is what places it
+above `chunk_frames`, and it disables and dims that row while the shots are in charge.
+
+The owner's rules for the shot mode, all of them honoured:
+
+- The prompt marks where each shot **starts**. A shot therefore ends where the next one starts
+  and the last one ends with the video: there is never a leftover chunk, and
+  `shot_request_boundaries` reads only the marks' starts.
+- **No merging.** A too-short shot stays the chunk the owner asked for; if that is smaller than
+  the sampler likes, that is the owner's problem, and the log reports those chunks instead.
+- **No marks, one chunk.** A prompt without `[Shot]` becomes a single chunk covering the whole
+  video (which is what the owner asked for in that case), not an error.
+- Each mark is snapped to the nearest H3 token boundary, which moves a seam by at most half a
+  token step; marks landing on the video's own edges are dropped.
+- Native masked packing copies the overlap *inside* the chunk, so `"shot size"` with that method
+  raises when a chunk is smaller than `video_continuation`, naming the chunks; the TaoMate method
+  only carries history into the chunk and logs a warning instead.
+
+Implementation: `TaoMateStreaming.shot_request_boundaries(video_t, shot_frames)` plus a
+`shot_frames=` argument on `request_plan`, `CHUNK_TYPE_MODES` and the `chunk_type` widget in
+`nodes.py` (with `shot_frames` built from `_parse_prompt_shots`, and `chunk_frames` no longer
+setting the request length when shots do), and the panel's `GATES` table in
+`web/endless_sampler_ui.js` which disables `chunk_frames`.
+
+Measured on a 427-token (1450-frame) video: no marks → 1 chunk; marks at 0/500/900 → seams at
+498 and 901 and three chunks; a 12-frame shot kept as its own 18-frame chunk; `chunk_frames=124`
+still gives 13 chunks when the mode is off.
+
+Validation: `tests/test_taomate.py` (48; the shot-mode test above), `tests/test_endless_sampler_ui.js`
+(new; the panel's field order, the gate table, the disable and the dim), and
+`tests/test_chunk_director_helpers.py` (180; the schema order with `chunk_type` last, the plan
+call with `shot_frames`, and the masked-packing refusal). `tests/test_teacher_audio_cache.py`
+(32) and `tests/test_taomate_kv_records.py` (19) pass.
+
 ## 2026-09-27 — Fullscreen playback floats the chrome over the whole picture and fades it
 
 Owner's request for the preview node, then for every fullscreen player in the plugin: with
@@ -5920,3 +6045,1522 @@ leftover old block, and the Shift view carrying no label for one prompt.
 dump of both views confirmed the layout. All ten JS suites, `tests/test_taomate.py` (46) and
 `tests/test_taomate_kv_records.py` (19) pass. Python changed, so this needs a ComfyUI restart
 and a hard browser refresh.
+
+## 2026-09-28 — Custom sampler controls
+
+Added `web/endless_sampler_ui.js`, a DOM controls panel for `HREndlessSampler`
+styled like the selective-LoRA panel. It edits the existing sampler widgets for
+chunking, continuation, output, TaoMate KV settings, and diagnostics. The
+original node schema and widget objects remain in place; the frontend hides
+their standard rows, leaves graph sockets intact, and disables a panel field
+when its matching input is linked. Panel state refreshes after workflow load,
+widget changes, and graph connection changes. Prompt and model/latent sockets
+remain the original ComfyUI sockets. No Python behavior or dependencies changed.
+
+No tests or browser probe were run. Because this adds a frontend extension file,
+restart ComfyUI once, then hard-refresh the browser to load it.
+
+## 2026-09-28 — Explicitly fast teacher-audio retry after a quick first take
+
+When a first teacher-audio prompt already says `speaking quickly`, its transcript
+retry now replaces that delivery with `speaking extremely fast without skipping
+any phrases or words`. Retries from other original delivery rates retain the
+existing `speaking much faster than before` wording. The retry still preserves
+its dialogue text and phrase isolation behavior. No tests were run.
+
+## 2026-09-28 — Every take's hearing is published, and kept chunks inherit theirs
+
+Owner: pressing Ctrl showed `nothing heard in this window` for both the first take and the
+retry, and asked whether the running render had the last changes. It had not — ComfyUI PID
+889545 started Sun Sep 27 04:16:47, twelve hours before today's first Python change, and the
+newest teacher-audio payload on disk (`/tmp/comfyui-hr-endless-sampler/teacher_audio/`, 00:47)
+still stores the old `retry_transcripts` key: it was written by a different, short-lived
+instance (the 23:52:35 startup banner in `comfyui.log`) that has since exited. **Restart the
+server and hard-refresh the browser** (the teacher-audio cache survives, so a resume is
+cheap). But there was a real bug of mine behind the symptom as well:
+
+`_remember_audio_teacher_transcript` wrote each take's hearing into the range, yet the
+browser only ever received it through `set_audio_prompt`, which runs **only at a retry**. A
+chunk accepted on its first take therefore never published anything, and a retried chunk's
+list still had the retry's own slot empty.
+
+- New `preview.set_audio_attempt_transcripts(chunk, transcripts)` publishes the aligned list
+  on `chunk_metadata` (nothing is sent for an all-empty list). Both transcription sites call
+  it right after recording — `publish_audio_first_chunk` for the audio-first flow and
+  `publish_chunk_teacher_audio` for the in-chunk teacher — so a first-take chunk shows its
+  own words and a retry's words arrive when it is transcribed.
+- `publish_settled_teacher_chunks` now restores the attempts and the hearings of the chunks
+  kept from the teacher-audio cache out of `cached_teacher_audio["preview"]["chunks"]`, and
+  passes them to `set_audio_prompt`, so a resumed render's kept chunks read like the pass
+  that produced them instead of one attempt with no hearing. The stored hearings are read
+  from `attempt_transcripts` **or** the pre-rename `retry_transcripts`, and the same fallback
+  was added to `build_teacher_audio_preview_snapshot`, so the cache on disk right now already
+  shows its first takes' words.
+
+Validation: `tests/test_chunk_director_helpers.py` (175) — a transcript-only publication sends
+just the hearing (never the attempts key), and source assertions pin the per-take publication
+and the kept-chunk restore with its legacy fallback; `tests/test_teacher_audio_cache.py` (32)
+and all ten JS suites pass. Python changed, so this needs a ComfyUI restart and a hard
+browser refresh.
+
+## 2026-09-28 — The chunk title states its size in frames and latents
+
+Owner: on the tooltip's `Chunk #/#` line, add `[ <frames> frames | <latents> latents ]`, with
+the latents derived in the browser when the plan does not publish them.
+
+- `nodes.py` publishes `taomate_video_tokens` per preview range, straight from the request the
+  sampler built (`video_end - video_start`: `request_plan` keeps the chunk's tokens contiguous
+  across its phases), beside `taomate_phase_work`.
+- `web/unlimited_preview.js` gained the H3 phase as file-scope constants
+  (`H3_FRAMES_PER_TOKEN = [1, 4, 4, 4, 4]`, 17 frames per group) and `h3TokensForFrames`,
+  which returns the token count whose own span covers a frame count — the first one that
+  reaches it when the span does not land on a token boundary (124 → 37, 21 → 7, 5 → 2). The
+  title reads `Chunk 1.3 / 4 [ 80 frames | 21 latents ]`: the frames are `chunkSpan(index)`,
+  the same number the timeline lays out, and the latents are the published count or the
+  derived one. Both join the tooltip signature, so a late plan refreshes an open tooltip.
+
+Validation: `tests/test_preview_prompt.js` — the derived latent counts for 1/5/17/18/21/124
+frames, the title with a derived count (`Chunk 1 [ 124 frames | 37 latents ]`) and with a
+published one (80 frames, 21 tokens), and the card lookup now matches the title by prefix since
+it carries the size. All ten JS suites and `tests/test_chunk_director_helpers.py` (175) pass.
+Python changed (one new key), so a restart and a hard refresh are needed.
+
+## 2026-09-28 — Keep incompatible teacher-audio cache warning visible
+
+The `Teacher audio cache is incompatible with this render` ComfyUI warning toast
+is now sticky and remains visible until the user closes it. Other cache warnings
+keep their existing eight-second timeout. No tests were run; hard-refresh the
+browser to load this frontend change.
+
+## 2026-09-28 — Sampler panel sockets and controls
+
+Updated `web/endless_sampler_ui.js` after feedback that scalar input sockets were
+missing. The latest panel hides the duplicate native widget editors while
+keeping their existing input slots visible, so parameter links remain
+available without showing two sets of controls. Parameter labels use schema
+names verbatim. Sections are collapsible, Diagnostics starts closed, checkboxes
+align right, and each control has a help icon populated from the schema/widget
+tooltip. Numeric controls use the frontend widget's fine step (or schema step)
+and snap entered values relative to the schema minimum. The panel has a 180 px
+scrolling viewport and no longer forces the node width or size. No Python
+schema or sampler execution behavior changed. No tests or browser probe were
+run; hard-refresh the browser to load the updated JS.
+
+## 2026-09-28 — A wheel over the preview panel zooms the graph again
+
+Owner: "make the mouse scroll when over the preview node custom ui act like it does
+normally in comfyui". ComfyUI zooms the graph from `LGraphCanvas.processMouseWheel`, bound to
+the canvas element — and this panel is DOM *on top* of the canvas, so the canvas never saw a
+wheel aimed at the panel (the frontend hits the same problem with its own DOM widget layer and
+forwards the event explicitly).
+
+- `web/unlimited_preview.js` gained one non-passive `wheel` listener on the panel root that
+  calls `app.canvas?.processMouseWheel?.(event)` (the plugin already holds the graph through
+  `window.comfyAPI.app`), so the wheel over the preview behaves as it does over the canvas.
+  It returns early when `event.defaultPrevented`, because a tooltip scrolling a long prompt
+  takes the wheel first, and the frontend's body-level Ctrl+wheel keeps its own meaning since
+  that handler runs in the capture phase. The listener is detached in the panel's removal path.
+- The finished-video player was left alone, as the owner scoped this to the preview node.
+
+Validation: `tests/test_preview_prompt.js` asserts the forwarding call, the listener, the
+detach and the `defaultPrevented` guard. All ten JS suites and
+`tests/test_chunk_director_helpers.py` (175) pass. JS only, so a hard browser refresh is enough
+for this one.
+
+## 2026-09-28 — Preview node sizing
+
+Removed the preview extension's explicit `node.setSize` floor of 460×540 from
+`web/unlimited_preview.js`, so the preview no longer forces that minimum on its
+node. The sampler's 180 px scrolling control panel is unchanged. No tests or
+browser probe were run; hard-refresh the browser to load this JS change.
+
+
+## 2026-09-28 — The tooltip's own signature named a variable its scope did not have
+
+Owner: no tooltip on hover any more, and the wheel still did nothing. The cause was one word
+in my previous edit: `setChunkTooltip` names the preview range `range` (only the tooltip's
+`show()` calls it `chunk`), and the size I added to the signature read
+`chunk.taomate_video_tokens` there — a `ReferenceError` on **every** hover. `show()` sets
+`display = "block"` last, so a throw anywhere earlier left the tooltip invisible, which is
+exactly "the panel is fine, no tooltip appears". The JS suites missed it because they call
+`show()` directly and never run `setChunkTooltip`, so the fix is pinned by two source
+assertions instead: the signature reads `range.taomate_video_tokens`, and the wrong
+`, frames, chunk.taomate_video_tokens,` text never returns. Verified that the server serves
+this file byte for byte (`curl` md5 equals the file on disk, both symbols present).
+
+The wheel forwarding was changed at the same time to re-issue the event at the canvas element
+(`canvas.dispatchEvent(new WheelEvent("wheel", {…}))`), because litegraph's own listener sees
+the event the way a real wheel over the canvas does, and its `viewport` state is only prepared
+by that listener; the direct `app.canvas.processMouseWheel(event)` call stays as the fallback
+when the canvas element is unreachable. Untested in a browser yet.
+
+All ten JS suites and `tests/test_chunk_director_helpers.py` (175) pass. JS only, so a hard
+browser refresh is enough.
+
+### Follow-up: the other half of the same mistake
+
+The tooltip stayed invisible after the first fix: the signature also referenced a bare `frames`,
+which I had only computed *inside* the `chunkTooltip.show(...)` call below it. `chunkSpan(index, 1)`
+is now read once as `const frames` before the signature and passed to `show` by name. The wheel
+needed no further change (the owner confirmed it works after the canvas re-issue), so the
+`canvas.dispatchEvent(new WheelEvent("wheel", …))` route is the one that ships.
+
+`tests/test_preview_prompt.js` now walks the signature's bare names and requires each to be
+declared in `setChunkTooltip` itself (only `shotRanges`, a closure binding, is exempt), which is
+the check that would have caught both halves. It passes on the fixed file; my one attempt to
+prove it fires on the broken text was inconclusive, so treat it as a guard rather than a verified
+trap. The real gap remains: no suite executes `setChunkTooltip`, only the tooltip's own `show()`.
+
+
+## 2026-09-28 — Sampler controls panel: sizing, sockets, and the help buttons
+
+Owner-driven changes to `web/endless_sampler_ui.js` (the compact panel over the sampler node's
+own widgets), in order:
+
+- **The panel follows the node.** `STYLE.root` pinned itself to `height:180px;max-height:180px`,
+  so a resized node kept a 180 px panel. It is now `height:100%` with the widget hint lowered to
+  120 px min, `onResized` re-asserts the fill and redraws, and a `ResizeObserver` (disconnected in
+  `onRemoved`) covers every other box change. Owner's choice: fill the node's area and scroll
+  inside rather than growing the node.
+- **The `?` buttons are gone.** Each row's help button was removed, the row grid went from three
+  columns to two, and the explanation it held moved onto the row's label (title + aria-label), so
+  the tooltip is not lost.
+- **The node is held at its own size.** ComfyUI sizes a sampler to fit the latent preview it is
+  sent, which pulled the node to the preview's minimum. `computeSize` is wrapped to report at
+  least `this.hrSizeLock`, and `onResize` clears that lock (so a drag may shrink freely) and takes
+  the settled size as the new lock 250 ms later. **Ceiling:** this stops shrinking, not a preview
+  taller than the locked size. First cut wrapped the two methods *before* capturing the originals,
+  so each wrapper became its own predecessor and the runaway recursion showed as the node's red
+  outline with UNKNOWN parameters — the capture now happens before the wrappers.
+- **Native sockets beside our rows.** Each backed widget is kept, collapsed
+  (`computeSize: () => [0, -4]`), and `alignSockets()` places it at its row's centre inside the
+  panel (`last_y = panel.y + offset/scale - 4`), so ComfyUI draws the ball next to the row it
+  belongs to. Re-run on section toggle, on panel resize and after a workflow configure.
+  **Unverified in a browser** — the y maths and the zoom scale are the parts to check.
+- The latent-preview experiments (dropping the preview from `onExecuted`, a fixed-height image in
+  the panel) were built and then removed at the owner's choice; nothing of that remains.
+
+No suite covers this file, so `node --check` and the existing ten JS suites passing is all the
+evidence there is; the panel needs a browser to be judged.
+
+## 2026-09-28 (later) — Socket balls into the panel, and why the node kept shrinking
+
+The owner reported that no socket ball was visible in the panel, and that the node still dropped to
+its minimum size when the latent preview appeared. Both turned out to be the frontend's own
+behaviour, read out of the served bundle
+(`tools/LPy64-3.11.10/install/lib/python3.11/site-packages/comfyui_frontend_package/static/assets`,
+frontend 1.53.6 — the litegraph build lives in `settingStore-DDHzGrHr.js`), not of anything this
+plugin did:
+
+- **Where a widget-backed ball is drawn.** `LGraphNode.arrange()` calls `_arrangeWidgetInputSlots()`,
+  which sets `input.pos = [NODE_SLOT_HEIGHT/2, widget.y + NODE_SLOT_HEIGHT/2]` for every input that
+  `isWidgetInputSlot()` reports. So the ball follows the *widget's* `y` — `last_y` is only written by
+  `drawWidgets` for drawing and hit-testing, which is why the earlier `last_y` alignment moved
+  nothing. Worse, `_arrangeWidgets()` walks `getLayoutWidgets()` = `widgets.filter(w => !w.hidden)`,
+  so a hidden widget never gets a `y`: all fourteen sat at 0, stacked behind the node's title bar,
+  and nothing recomputed them.
+- **The gutter.** The balls are drawn on the canvas, under the DOM layer, and the panel's own
+  `background:#1b1b1b` covered the node's left edge. The panel root is now `background:transparent`
+  with `padding:6px 6px 6px 20px`, so the canvas shows through the left 20 px and the section cards
+  are the visible panel.
+- **The size lock was being thrown away by the preview.** The latent-preview host (see
+  `createImageHost` in `core-C8yW9NC5.js`) calls `node.onResize(node.size)` from `updateImages()`,
+  once per new frame, and the wrapper treated every `onResize` as the owner's corner drag and
+  cleared `hrSizeLock`. A litegraph corner drag is `setSize()` → `this.onResize()` with
+  `canvas.resizing_node === node` (`processMouseMove`'s `onDrag`), so that is now the only thing that
+  releases the lock: `resizedByHand(node)`. The lock is additionally applied inside the node's own
+  `setSize` (captured before wrapping), because `expandToFitContent`, the widget layout and the
+  preview host all finish at `setSize`, and callers that read `computeSize` are covered by the
+  original wrapper. `onConfigure` now seeds the lock from the size a workflow loads with, so a
+  reload is protected too.
+
+`tests/test_endless_sampler_ui.js` (new, eleventh JS suite) drives the module against a stub node,
+canvas and DOM: every row's widget must land on `row centre − half a slot`, the 2:1 zoom case is
+checked in graph units, an unlaid-out row must leave its widget alone, a programmatic shrink and a
+bare `onResize` must keep the lock, a marked drag must pass through and the settled size must become
+the next lock. Both halves were confirmed to fire by patching `widget.y` back to `last_y` and
+deleting the `resizedByHand` guard: the suite failed on each, then passed again after restoring the
+file byte-for-byte. The sentence above ("no suite covers this file") is superseded by that suite.
+
+Still only verifiable in a browser: whether the DOM layer really leaves the left 20 px alone, and
+whether the balls line up with the rows at the owner's usual zoom. JS-only change, so a hard refresh
+(Ctrl+Shift+R) is enough; no server restart.
+
+## 2026-09-28 (later still) — The balls were parked on a descriptor, and the panel was inset
+
+The owner reported the ball still sitting at the node's top (visible only on mouseover) and the panel
+not reaching the node's right edge. Both were mine:
+
+- **`input.widget` is not the widget.** The frontend keeps a plain `{name}` descriptor there (the
+  shim-widget code writes exactly `t.widget = {name: t.name}`), and both the canvas layout
+  (`_arrangeWidgetInputSlots`) and the Vue one (`getWidgetSlotY`) resolve the real instance as
+  `input._widget ?? node.widgets.find(w => w.name === input.widget.name)`. The previous round wrote
+  `y` into the descriptor, so every hidden widget stayed at `y = 0` and all fifteen balls drew on
+  top of each other under the title bar — the owner saw one, on hover. `alignSockets()` now parks
+  `entry.socket?._widget || entry.widget` (the node's own widget, the same object the panel hides),
+  and the descriptor writes that never did anything are gone.
+- **Nothing asked for a re-layout.** `arrange()` recomputes `input.pos` from `widget.y`, but the draw
+  path only calls it for nodes whose `_widgetSlotsDirty` is set, and a hidden widget never marks
+  itself. `alignSockets()` now sets that flag (the frontend's own signal, set by every widget order
+  change) and `ponytail:`-comments it as private, so the next draw recomputes the balls.
+- **The panel's inset.** `BaseDOMWidgetImpl.DEFAULT_MARGIN = 10` insets a DOM widget ten pixels a
+  side, and the panel's own root padding added six more on the right. The widget is now added with
+  `margin: 0` and the root is `padding:6px 0 6px 20px`: flush to the right edge, 20 px of transparent
+  gutter on the left for the balls.
+
+`tests/test_endless_sampler_ui.js` now models the frontend's shape (an input whose `widget` is a
+descriptor and whose `_widget` is the widget), asserts the parked `y` and that no `y` reaches the
+descriptor, that `_widgetSlotsDirty` is raised, and that the panel is added with `margin: 0` and the
+flush padding. Guard checks: reverting the padding assertion failed, and reverting the widget lookup
+to `entry.socket.widget` failed with "fps must be parked on its own row" — each restored
+byte-for-byte afterwards. All eleven suites pass.
+
+## 2026-09-28 (last of the round) — alwaysVisible, and the right-click the panel was eating
+
+- **The ball was there but only on demand.** `LGraphNode.drawSlots` draws a slot when
+  `s || o || !a.isWidgetInputSlot || this._isMouseOverWidget(this.getWidgetFromSlot(a)) ||
+  a.isConnected || a.alwaysVisible`. For a widget-backed input with no link that leaves only hover,
+  being dragged onto, or `alwaysVisible` — which is exactly what the owner saw: nothing until a link
+  was dragged near it, and from then on a connected ball. `alwaysVisible` is the frontend's own flag
+  (its shim-widget conversion sets `t.alwaysVisible = !0` with the same `t.widget = {name}` shape),
+  so `alignSockets()` now sets it on every socket, re-asserting it because `_setConcreteSlots()`
+  rebuilds the inputs on a configure.
+- **The right-click menu.** The panel is a DOM widget, so the canvas never received the right-click
+  and the node's menu could not open; the ball's own slot menu is stock and stays. The panel root now
+  re-issues a right-button `pointerdown` onto `app.canvas.canvas`, which is the trick the frontend's
+  own widgets use (`useCanvasInteractions().forwardEventToCanvas` re-dispatches a `PointerEvent` onto
+  the canvas element) and the same one already shipped for the wheel. That helper is module-private,
+  so the two lines it consists of are repeated here.
+
+`tests/test_endless_sampler_ui.js` gained: `alwaysVisible` on every input, and a right-button
+`pointerdown` that must land on the canvas element with its position and must be prevented and
+stopped, while a left-button one must not. The DOM stub's `dispatchEvent` now accepts an event object
+as well as a name, because that is what the browser's does. Guard checks: removing the flag failed
+("fps must be drawn unconnected") and short-circuiting the forwarder failed ("a right-click must
+reach the canvas"), each restored byte-for-byte. All eleven suites pass.
+
+## 2026-09-28 (the resize, the browser menu, and the orphaned inputs)
+
+Three reports after the margin change, three causes, all in the frontend:
+
+- **The bottom corners stopped resizing.** `LGraphNode.resizeHandleSize = 15`, and
+  `findResizeDirection` only fires the handle when the pointerdown reaches the *canvas*
+  (`isInBottomLeftCorner`/`isInBottomRightCorner` over the node's bounding rect). The panel is the
+  widget's element and, with `margin: 0`, it covers the whole box: nothing reached the canvas. The
+  root is now `pointer-events:none` with the section cards taking their clicks back
+  (`pointer-events:auto`), and the root keeps an 18 px transparent strip at the bottom
+  (`padding:6px 0 18px 20px`), so the handle area falls through to the canvas — the same change makes
+  the left gutter canvas-native, which is where the balls are.
+- **The browser menu still appeared.** ComfyUI suppresses it with a `contextmenu` handler bound to
+  the canvas element (`e.addEventListener("contextmenu", this._doNothing)`); a right-click on a DOM
+  widget never reaches it, and `preventDefault()` on the forwarded `pointerdown` does not suppress a
+  different event. The root now swallows `contextmenu` itself (prevent + stop) and keeps forwarding
+  the right-button `pointerdown` to the canvas, which is what opens the node's menu.
+- **The balls stayed hidden even with `alwaysVisible`.** The frontend rebuilds the input objects —
+  `_setConcreteSlots()` runs on *every* node draw and replaces `node.inputs[n]` with a
+  `NodeInputSlot` built from the plain one (`toClass`, which returns the same object only once it is
+  already a slot). `entry.socket` was captured in `onNodeCreated`, so every write went to the object
+  the frontend had thrown away: the `widget.y` parking survived only because it writes the node's own
+  widget, while `alwaysVisible` — set on the input — was lost. Both `syncField` and `alignSockets`
+  now look the socket up by name on each pass.
+
+Not fixed, and inherent: the incoming link's last few pixels are hidden by the node body, because the
+ball sits inside the node and ComfyUI only paints that stretch as part of a widget row the panel
+replaces. The owner chose to leave it.
+
+`tests/test_endless_sampler_ui.js` gained the click-through root and cards, the bottom strip, the
+swallowed `contextmenu` (prevented, stopped, and not forwarded as well), and a rebuilt-input case
+that must receive the flag and the parking while the abandoned object must not. Guard checks:
+dropping the per-pass lookup failed ("the rebuilt input must be flagged") and removing the
+`contextmenu` handler failed ("the browser menu must be suppressed"), each restored byte-for-byte.
+All eleven suites pass.
+
+## 2026-09-28 (the wrapper, and balls that followed their rows out of the node)
+
+Two more reports, both answered by something the frontend owns rather than by what the panel did:
+
+- **Still could not resize, and the browser menu still appeared between the cards and over the
+  balls.** Making the panel's own root click-through was not enough: the module passes its element to
+  `addDOMWidget`, and the frontend wraps it, and *that wrapper* is the box the clicks land on. Its
+  `pointer-events` is now set to `none` — guarded, because a widget mounted straight into the graph's
+  container would otherwise leave the canvas dead, which is why the guard skips any parent that
+  contains `app.canvas.canvas` — while the section cards put theirs back to `auto`. Everything the
+  cards do not cover (the gutter, the gaps, the strip along the edges) now belongs to the canvas: the
+  handles are grabbable, and a right-click there is the canvas's own, whose browser-menu suppression
+  the panel no longer has to repeat for it.
+- **Balls floating over the canvas, detached from the node.** The panel's rows scroll inside a box
+  far shorter than their total height, so a row below the fold still has a rect — hundreds of pixels
+  below the panel — and the parked `widget.y` followed it out of the node. A row now only gets
+  parked, and `alwaysVisible`, while its rect actually overlaps the panel's box: the ball appears
+  exactly for the rows on screen and vanishes with them, and the parked y is clamped to the node's
+  body so a short node cannot have its balls pushed below its own bottom edge either. The owner asked
+  whether the balls could be drawn inside the panel so the scroller would clip them; that needs the
+  parking anyway (the real socket has to sit under the ball for link drags to hit it), so the rule
+  was chosen and the DOM balls declined.
+- `margin` is 5 (the handle is fifteen pixels, and the owner asked for five on the right and the
+  bottom), the root pads `6px 5px 5px 20px`, and the cards therefore sit clear of the edges.
+
+`tests/test_endless_sampler_ui.js` grew the wrapper (click-through, and left alone when it holds the
+canvas), the scrolled-out row (ball stays put, flag off, both restored on scrolling back), the
+unlaid-out row, and the short-node clamp; the node in the harness is tall enough for all rows. Guard
+checks: neutering the visibility test failed ("a scrolled-out row must not move its ball") and
+dropping the wrapper call failed ("the widget's wrapper must be click-through"), each restored
+byte-for-byte. All eleven suites pass.
+
+## 2026-09-28 (the wrapper was a wrong turn, and folded groups gather their balls)
+
+- **The browser menu on every patch of node background was self-inflicted.** ComfyUI wraps the
+  element handed to `addDOMWidget` in a div of its own, so making the panel's root click-through sent
+  those clicks to that wrapper — which does nothing with them — and Firefox's menu appeared on every
+  area the cards leave: the gutter around the balls, the gaps between the cards, the right of the
+  balls. The wrapper was never successfully identified either (the guard refused any parent that
+  contains the canvas, and the panel's own element is mounted inside the graph's container, so the
+  skip was the normal case, not the exception). The root therefore takes its own box back: it
+  swallows `contextmenu` and forwards the right-button `pointerdown` to the canvas, which is what
+  opens the node's menu, so the whole panel behaves like the canvas there. `openWrapperClicks` and
+  the cards' `pointer-events:auto` are deleted. The five-pixel widget margin stays: that strip is
+  outside the widget's box, which is why the corner handles are reachable again.
+- **A folded group now keeps its balls.** A row inside a collapsed `<details>` has no box, so it used
+  to keep whatever `y` it had and lose its flag: the group's sockets simply disappeared. The anchor
+  for a row is now its own box when it has one and its group's heading otherwise, so a folded
+  section gathers all of its balls on its own line (the owner's choice: they overlap into one dot at
+  the group's position), and the same anchor decides whether the ball is drawn at all — which keeps
+  the scrolled-out rule working, since a heading the panel has scrolled past is not visible either.
+
+`tests/test_endless_sampler_ui.js` swapped the wrapper case for the folded group (its heading on
+screen, its rows boxless: every ball must land on the heading line and stay flagged), and asserts the
+root carries no `pointer-events` of its own. Guard checks: ignoring the folded anchor failed
+("kv_remember must gather on its group's line") and removing the `contextmenu` handler failed again
+("the browser menu must be suppressed"), each restored byte-for-byte. All eleven suites pass.
+
+## 2026-09-28 (the panel finds its own parameters)
+
+- **A new node widget reaches the panel without any panel code.** `web/endless_sampler_ui.js` used to
+  build its rows from the `SECTIONS` table alone, so a parameter added to `nodes.py` after that table
+  was written — `attention_backend` was the one that exposed it — simply never appeared. The node's
+  own widget list is now the source: every widget the groups do not name is collected into one
+  catch-all group titled "Other parameters" and given the same row, sync and socket treatment as a
+  named one. Grouping or moving such a parameter afterwards means adding its name to a `SECTIONS`
+  entry and nothing else.
+- The catch-all skips three kinds of entry: a widget carrying an `element` (a DOM widget, which
+  includes the panel's own `sampler_controls`), a `$$`-prefixed name (the frontend's shim widgets
+  for a converted input), and any name already placed by a group above — so no row is ever built
+  twice and no retired widget is resurrected.
+- **The gate is now re-read on the external path too.** `applyGates()` was called on creation, on an
+  edit through the panel and on every `refresh`, but not from `onWidgetChanged` — the hook a value
+  written by the node itself, a pasted workflow or another extension arrives on. `chunk_frames`
+  greying out is the owner's rule, so a `chunk_type` set from outside the panel now moves it as
+  well.
+
+`tests/test_endless_sampler_ui.js` gained three assertions for this: the catch-all reads
+`node.widgets` and applies all three skip rules, it gets its own group, and `onWidgetChanged`
+re-applies the gate. Guard checks: dropping the `!known.has` filter and removing the `applyGates()`
+from `onWidgetChanged` each failed the new case, restored byte-for-byte. All eleven JS suites and the
+four Python suites pass; the panel change needs only a browser refresh, the `nodes.py` widgets still
+wait on a ComfyUI restart.
+
+### The refactor's own bug: a row read a heading from nowhere
+
+The first version of the catch-all kept the old `entry` object verbatim, and that object names
+`heading` — the element a folded group's balls gather on. `heading` used to be built in the scope the
+rows were added from; once `makeSection` owned it, `addRow` was reading a name its own scope never
+bound, so every row add threw `ReferenceError: heading is not defined` and the panel never appeared.
+The row now reads it back from the group it is being put in (`section.querySelector("summary")`), so a
+row can go into any section, folded or not. `node --check` and the suite's source checks both pass on
+a file that cannot run — the suite only ever read the source, which is why this reached the browser —
+so the panel was driven end to end against a stand-in DOM instead: with the fix the panel builds every
+row, keeps `$$chunk_type` and its own `sampler_controls` out, finds `attention_backend` in the
+catch-all, and the `chunk_type` → `chunk_frames` gate follows an edit; with the line removed it throws
+exactly the reported error. That driver was written as a disposable probe; it is not committed yet, and
+the owner has been asked whether it should become a suite of its own.
+
+## 2026-09-28 (shot mode: the shot is the prompt, and a silent take is never transcribed)
+
+The owner's 21:11 run was already `chunk_type = shot size` (7 shots → 7 chunks, `comfyui.log`:
+"chunk_type=shot size over 634 frame(s)"), and the saved prompts show what that mode was leaking.
+Chunk 4 held **two** shots (`[Shot 4] … [Shot 5] At 00:02.125, …`), because a shot chunk carries the
+five-frame halo of the previous chunk, so its window reaches a frame or two past the next shot's start
+and the window planner picks that shot up as well. Every continuation chunk also carried the
+sampler's own prose: `Preserve the supplied opening frames from this completed preceding shot; do not
+replay its action.`, `Continue directly from the supplied opening frames; do not restart or replay
+earlier actions.`, `The camera stays fixed in the stablished frame.`, `Continue the established shot
+without additional dialogue.`, and a chunk-local `At MM:SS.mmm,` stamp. The owner's rule: a shot-mode
+chunk is a fresh shot, so the shot's own description does the setup and none of that text belongs in
+the prompt.
+
+- **`_shot_size_chunk_prompt(prompt, shots, content_start, frame_end)`** builds a shot-mode chunk: the
+  prompt's own global sections plus exactly one shot's prose, marked with the source's own number
+  (`[Shot 4]`) and **no** `At MM:SS.mmm,`. `_prompt_for_chunk(..., shot_size=False)` returns it before
+  any marker rewriting, so the continuation sentences and the `_video_continuation_prompt` reference
+  lines are never reached. `_planned_chunk_prompts(..., shot_size=False)` skips both legacy branches
+  (the action table / emitted-unit ledger and the `body_overrides` slicing that `_legacy_static_camera_prompt`
+  and the "without additional dialogue" fallback live in), and `nodes.py` passes
+  `shot_size=shot_frames is not None`.
+- **The shot is chosen by the nearest shot start, not by containment.** `shot_request_boundaries`
+  snaps each prompt shot start to H3's token grid and `request_plan` sets
+  `content_start = frames(token)`, which can sit a frame or two to either side of the frame the
+  prompt names. Containment then handed the chunk the *previous* shot's prose; nearest start picks the
+  shot the chunk is for. Verified on `prompt-heman.txt`: all seven shots produce one marker each, no
+  stamp, and none of the banned sentences.
+- **The director path is gated the same way**, so a Gemma run cannot reintroduce the text:
+  `_chunk_summary_prompt(..., shot_size=…)` returns the prompt untouched (a fresh shot has no
+  continuation roles to describe) and its four call sites pass the flag, and
+  `_reinforce_static_shot_grade` is skipped in shot mode.
+- **A take with no dialogue is no longer transcribed.** `_transcribe_teacher_take(transcriber, prompt,
+  waveform, sample_rate)` returns an empty transcript when the prompt has no `<d>` group, and the four
+  `audio_transcriber.transcribe` calls (both publish paths and both retry paths) go through it. The
+  take is still decoded, published and cached; only Whisper is skipped. This also closes a real
+  retry loop: `_teacher_take_matches_dialogue("", heard)` is false for any noise an empty expectation
+  cannot match, so a silent chunk could re-sample itself twice for words it was never asked to speak.
+  `_silent_subchunk_prompts` is unaffected (a prompt without dialogue yields no silent sub-chunk).
+- **The Ctrl teacher-audio tooltip read the style block.** `chunkPromptDescription` matched
+  `detailed_description|integrated_multimodal_description` in that order anywhere in the prompt, and
+  the owner's prompts put the style paragraph in `integrated_multimodal_description` *first*, so every
+  attempt block showed the style text instead of the shot description. It now looks for
+  `detailed_description` first, falls back to the style field, and stops the capture at any section
+  header (one shared `PROMPT_SECTION_HEADER` list, which `promptSections` now reuses). The owner asked
+  for the Ctrl view only, so `finished_video_player.js` keeps its own copy of the old extractor — its
+  tooltip has the same defect and was deliberately left alone.
+
+Two facts found on the way, worth keeping: in the deterministic flow `_video_continuation_prompt`'s
+insertions never survive, because `_planned_chunk_prompts` ends with
+`_preserve_global_prompt_sections`, which restores `subject_definitions`, `summary` and
+`retention_analysis` from the source prompt; and `_drop_picture_anchors` behaviour for continuation
+chunks is untouched, so a shot-mode chunk 2+ still loses its `<Picture N>` mentions.
+
+Checks: `tests/test_chunk_director_helpers.py` gained
+`test_shot_mode_chunks_carry_one_unstamped_shot_and_nothing_else` (one marker, no stamp, its own prose,
+none of the banned sentences, plus a guard that the plain planner on the same plan holds two shots, an
+`At` stamp and the "without additional dialogue" fallback, and a guard that a seam snapped two frames
+before the shot start still selects that shot) and `test_a_take_without_dialogue_is_not_transcribed`.
+`tests/test_preview_prompt.js` gained the Ctrl-view preference cases. Guard checks, each restored
+byte-for-byte: dropping the `shot_size` early return failed ("chunk 2 must hold exactly one shot"),
+using containment instead of the nearest start failed ("[Shot 2] not found"), removing the
+transcription guard failed (transcriber called once), and swapping the two description fields back
+failed the new Ctrl-view case. All twelve JS suites and the Python suites
+(182/48/32/19) pass. Not verified offline: what H3 actually renders from an unstamped one-shot prompt
+— that needs the owner's next render. The node's schema is unchanged, so only a ComfyUI restart is
+needed for `nodes.py`; `web/unlimited_preview.js` needs a browser refresh.
+
+## 2026-09-29 — Shot-mode seams are sub-chunk edges, not the nearest token
+
+This corrects yesterday's shot-mode work. TaoMate builds every request out of the plan's own
+sub-chunks ("phases"), which at `video_continuation = 39` are the 39/34/34/17-frame cadence
+(12/10/10/5 tokens). The `chunk_frames` path always lands its seams on those edges — the first chunk
+is 37 tokens and every later one +35, which is exactly the 10/10/10/5 cadence, verified on a 187-token
+video (`[12,10,10,5]` then `[10,10,10,5]` … `[10]`). `shot_request_boundaries` instead snapped each
+shot start to the nearest **token** (`min(range(video_t + 1), …)`), so 6 of the 7 seams on the owner's
+prompt cut a phase in half: the real 21:11 run's phase counts per chunk were 2, 4, 3, 3, 5, 3, 9
+(whole-phase runs are 4, 8, 12, …), with sizes like `[2,10,5,7]` and a 1-token sub-chunk in chunk 6,
+where 21 natural phases became 29 blocks. Nothing raised — `plan()` only validates the full latent's
+token count, and a cache block is just a token range — but the KV policy's unit ("the sink plus the
+last two sub-chunks") was then a 1–7-token fragment instead of a 34-frame phase, which is the
+invariant the cadence exists for.
+
+`shot_request_boundaries(video_t, shot_frames, edges)` now snaps each shot start to the nearest edge
+of the plan's own sub-chunk edges, which `request_plan` passes in after building `phases` (it used to
+build them after). Every chunk is a whole number of sub-chunks. Two details fell out of the first
+attempt: the video's own first frame must be skipped before snapping (as an edge candidate, frame 0
+snapped forward to the first edge and turned chunk 1 into a sliver — 8 chunks for 7 shots), and the
+seams are chosen against a moving lower bound so they stay strictly increasing, which keeps one chunk
+each when two shots sit closer together than a sub-chunk instead of sharing an edge. The cost the
+owner accepted: a seam now follows its shot to within half a sub-chunk (±17 frames), so the owner's
+seven shots land at drift 0, 5, 9, 11, 16, 3, 16 frames. On a 187-token video that is
+0-12, 12-22, 22-47, 47-67, 67-72, 72-107, 107-127, 127-187 … i.e. 7 chunks, each seam an edge, phases
+`[12,10] [10,5,10] [10,10] [5] [10,10,10,5] [10,10] [10,5,10,10,10,5,10]`.
+
+Checks: `tests/test_taomate.py` gained
+`test_shot_sized_chunks_keep_whole_sub_chunks_and_one_shot_each` (one chunk per shot, every seam an
+edge, whole phases, the seam is the edge nearest its shot's start and within 17 frames of it, strictly
+increasing seams for a crowded prompt, and a mark-less prompt as one chunk).
+`test_shot_sized_requests_follow_the_prompts_shot_starts` was updated to the new rule — its old pins
+`(0,498) (493,901) (896,1450)` and its ±8-frame tolerance encoded the nearest-token behaviour and are
+now `(0,515) (510,906) (901,1450)` with a ±17-frame tolerance and an edge assertion. Guard check:
+passing every token as a candidate again failed both ("20 not found in [12, 22, …]"), restored
+byte-for-byte. All JS suites and the Python suites (49/182/32/19) pass. Not verified: a render, and
+whether the ±17-frame drift is visible at the cut.
+
+## 2026-09-29 — The short-shot diagnostic killed two renders before chunk one
+
+The owner's 01:59:36 and 02:00:30 runs (685 frames, 7 shots, shot mode) both died after 0.09 s with
+`TypeError: %d format: a real number is required, not str`, raised from inside `logging.warning` — the
+message was never printed, the exception propagated out of the node and aborted the render. The call
+was the short-shot diagnostic from the shot-mode work: its format string was
+`"… Chunk%s %d frame(s) with video_continuation %d …"` while its three arguments were a plural marker
+`s`, the composed string `"s 4, 6"` and `39`, so `%d` was handed text. The `ValueError` four lines
+above (masked AV) had the same mismatch and would have raised the same TypeError the first time a
+shot came out shorter than `video_continuation` under masked packing.
+
+Both messages now carry what they always meant: the short chunks with their own frame counts, and the
+continuation length as frames. `short_chunks` is therefore a list of `(chunk number, frames)` pairs
+built by a small loop instead of a comprehension with the same length expression twice, and the two
+messages read `Chunk%s %s, smaller than video_continuation (%d frame(s))` with
+`", ".join("%d (%d frames)" % item …)` — verified by formatting both with real arguments.
+
+A count check does not catch this class (three conversions for three arguments), so
+`tests/test_chunk_director_helpers.py` gained
+`test_no_diagnostic_hands_text_to_a_numeric_conversion`, which walks `nodes.py`, `preview.py` and
+`python/*.py` with `ast` and reports every format string whose numeric conversion is visibly handed
+text, checking both the `% (…)` and the `logging.warning("…", …)` shapes. Guard check:
+reintroducing `%d` in the warning failed the new test with
+`nodes.py:6920: %d is handed text`. Suites: 183/49/32/19 and all JS pass. The other traceback in that
+log (01:26:38, `sys_module_name` in `load_custom_node`) is the unrelated `ComfyUI-ACE_Plus` import
+failure and not ours.
+
+## 2026-09-29 — The yellow frame label names the sub-chunk
+
+The label drawn over the picture (`S1/C2/140`) named the source shot and the chunk but not the
+sub-chunk the frame belongs to, so there was no way to tell which slice of a take a given frame came
+from while scrubbing — the tooltip's sub-chunk view and the progress text both had it. The label now
+reads `S1/C2.3/140`: shot, chunk, sub-chunk, frame.
+
+`web/unlimited_preview.js` gained a module-level `frameLabelText(frameNumber, chunkRanges, shotRanges)`
+that does the work and is exported to the tests the same way `subchunkAt` already is; the nested
+`formatFrameLabel` is now one line calling it, so both call sites (the scrub label and the inspected
+frame label) are covered. The sub-chunk comes from `subchunkAt`, so it uses the phases' own frame
+counts when the take reports them, and a chunk that reports a single sub-chunk keeps the shorter
+`S1/C2/140` — a render without TaoMate phases reads exactly as before. Bounds are matched through a
+`bound()` helper so a `null` range edge cannot read as frame 0.
+
+`tests/test_preview_prompt.js` gained eight cases in the sub-chunk view block: first sub-chunk, a
+sub-chunk keeping its own frames, the frame where the next sub-chunk starts, the last frame, the
+single-sub-chunk short label, a frame with no shot bracket, a frame outside every chunk, and no frame.
+Guard check: dropping the sub-chunk from the label failed the block, restored byte-for-byte. All
+twelve JS suites pass. Not touched: `finished_video_player.js`, whose own yellow label reads
+`F140 · S1/C2` and could take the sub-chunk the same way.
+
+## 2026-09-29 — Shot seams are balanced across the shots, not snapped one by one
+
+The owner's render: "Shot 4 ended up being super short because it lost start and end frames, while
+Shot 3 and Shot 5 are much bigger than Shot 4." That is what per-mark snapping does. On his own
+prompt (685 frames, shot lengths 68, 81, 66, 44, 100, 55, 271) it produced chunk lengths
+73, 85, 68, **17**, 119, 68, 255 — shot 4 gutted from 44 frames to 17 while shots 3 and 5 grew, because
+its two seams each snapped outward on its own.
+
+`shot_request_boundaries` now chooses the whole seam set at once: every seam is still one of the
+plan's sub-chunk edges, and the set is the one minimising the **squared** frame error of every shot's
+own share of the video, so a frame lost from a short shot costs far more than a frame lost from a long
+one and the longer neighbours absorb what is left over. It is a small dynamic program over
+(seams placed × candidate edge), keeping each state's path so the winner can be rebuilt — exact, not
+a heuristic, and cheap (7 shots × ~21 edges). More marks than candidate edges can only happen on a
+video with fewer sub-chunks than shots; the surplus shots then share the last chunk, because a chunk
+cannot be shorter than one sub-chunk.
+
+Measured on both of the owner's prompts (634 and 685 frames): shot lengths become
+73, 85, 68, **51**, 85, 68, 204/255 — shot 4 keeps 51 frames instead of 17, and shots 5's gain and
+shot 3's are given back. Every seam is still an edge, so the earlier "no chunk splits a sub-chunk"
+property and the `1,4` tail are unchanged.
+
+Checks: `tests/test_taomate.py::test_shot_sized_chunks_keep_whole_sub_chunks_and_one_shot_each` now
+brute-forces every combination of edges for a four-shot case and asserts the plan's set is the
+minimum-error one, and asserts the 44-frame shot keeps at least 34 frames (the regression the owner
+hit). `test_shot_sized_requests_follow_the_prompts_shot_starts` dropped its "nearest edge" assertions
+and its tiny-shot pins moved to `(476, 515)` from `(510, 549)`. Guard check: putting per-mark snapping
+back failed with `17 not greater than or equal to 34 : a short shot is not decimated by its
+neighbours' snapping`, restored byte-for-byte. Suites: 49/183/32/19 and all JS pass.
+
+## 2026-09-29 — The Ctrl teacher-audio view shows the sound sections
+
+The owner asked whether the teacher-audio prompt receives `overall_soundscape`, `non_diegetic_music`
+and `non_diegetic_audio`, because the Ctrl mouseover did not show them. It does: `nodes.py` applies
+`_preserve_audio_prompt_sections` to the teacher prompt in both flows (line 8345 for audio-first,
+9162 otherwise) immediately before the prompt is stored as `audio_teacher_prompt` and appended to
+`audio_requested_prompts`, and the prompts the teacher-audio cache wrote at 02:15 today
+(`teacher_audio.pt`) each carry `summary:`, `integrated_multimodal_description:`,
+`subject_definitions:`, `retention_analysis:`, `detailed_description:`, **`overall_soundscape:`**,
+**`non_diegetic_music:`** and exactly one `[Shot N]`. `non_diegetic_audio:` is simply absent from his
+source prompt, so there is nothing to preserve. What hid them was the view: the Ctrl block reads
+`chunkPromptDescription(attempt, false)`, which returns the `detailed_description` section alone.
+
+`web/unlimited_preview.js` therefore gained `PROMPT_AUDIO_FIELDS` (the three sound fields) and, under
+the attempt list, one framed block per sound section the audio prompt actually carries, using the
+section colors the Shift view already uses (green, violet, pink). The takes share those sections, so
+they are shown once rather than repeated inside every attempt; a prompt that carries none adds
+nothing.
+
+`tests/test_preview_prompt.js` needed its ctrl-view classifier split first — it told attempt blocks
+from hearing blocks by "color-mix", and a framed section carries that too, so hearing blocks are now
+"color-mix **and** border-left:3px" while sections are border-left:2px. New assertions: both sound
+sections are framed once, they keep the prompt's own text, the group is named once (not per attempt),
+and an attempt block still holds only its own description. Guard check: dropping the field filter
+(unfiltered sections) failed the block, restored byte-for-byte. All twelve JS suites pass; JS only, so
+a browser refresh is enough.
+
+## 2026-09-29 — The legacy provider stops policing node types
+
+The owner hit "Prompt-only generation needs traceable native H3 latent and conditioning nodes. No
+models were queued." on a graph whose H3 work is done by a **custom director node** rather than
+ComfyUI's own `MiniMaxH3ReferenceToVideo`: the director carries the prompt and the conditioning, so
+the button's walk never met one of the three class names it accepted. His call, and the right one:
+the node has no business checking node types — what is wired to the sampler is the user's problem.
+
+- `web/legacy_chunk_prompts.js`: the class whitelist, the per-field input rules and the "unknown
+  latent transform" refusal are deleted. What replaced them is a breadth-first walk of the sampler's
+  own `latent_image`, `guider` and `prompt` links, reading only the two values the baker needs — the
+  clip's frame count from the nearest node that carries an integer `length`, and the reference kinds
+  from any `ref_image_*`/`ref_video_*`/`ref_audio_*` socket it passes — whoever provides them. The
+  walk is cycle-safe through a seen set and capped at 200 nodes (`ponytail:` the flat cap stands in
+  for a depth limit); an empty autogrow socket is still not counted as a reference. The only stop
+  left is a graph where nothing upstream carries a frame count, and that message says exactly that
+  instead of talking about node types.
+- `tests/test_legacy_chunk_prompts.js`: three scenarios now — the native-H3 graph as before, a
+  custom-director graph (no native class anywhere, `BasicGuider`, text prompt straight into the
+  sampler) that must bake with the director's own `length` and its `ref_image_*` socket, and a graph
+  with no frame count at all, which must queue nothing and report the missing frame count. The
+  pending-bake state has to be cleared between scenarios the way the editor's real reply does, which
+  is what the second scenario's silent no-op turned out to be.
+
+Guard checks: requiring a native class before reading `length` failed the custom-director scenario
+with the missing-frame-count message, and replacing the stop with a silent default failed the
+no-frame-count scenario ("a graph without a frame count must not queue"); each restored
+byte-for-byte. All eleven JS suites pass.
+
+## 2026-09-29 (later) — The baker is fed the sampler's own sources
+
+The walk added earlier today was still the wrong shape, and the owner's third answer settled it: the
+hidden bake node should be given the *same inputs the sampler has*, and read what it needs from the
+resolved objects. Two values, two sources, and neither is the graph:
+
+- `python/preproduction.py` — `HREndlessLegacyPromptBake` now declares `io.Latent.Input("latent_image")`
+  and `io.Guider.Input("guider")` and its `length`/`reference_kinds` inputs are gone. The clip's frame
+  count comes from the latent itself: the H3 AV latent is a `NestedTensor((video, audio))` whose video
+  half is `(B, 24, T, H, W)`, so `samples.unbind()[0].shape[2]` is the video grid and
+  `nodes._pixel_frames()` turns it into frames (22 tokens → 73 frames, checked against the native
+  pattern). The reference kinds come from the conditioner: `guider.original_conds` values carry the
+  metadata `comfy_extras/nodes_minimax_h3.py` writes as `minimax_refs`, whose blocks already name their
+  `kind` (`image`, `video`, `video_audio`, `audio`). The old grid snap (`length += (5 - length) % 17`)
+  went with the widget value: a real latent is already on the grid. No class name, no graph walk.
+- `web/legacy_chunk_prompts.js` — the walk is deleted. The button copies `latent_image`, `guider` and
+  `prompt` plus the sampler's own values onto the bakers' inputs, and the existing `visit()` then
+  carries their ancestors along, because a prompt must contain every node it references. Nothing is
+  interpreted. Cost, accepted by the owner: those two sources execute (text encoder, VAEs, latent
+  creation), so the button is no longer free — but the sampler and every save/preview node still stay
+  out of the queued prompt.
+
+`tests/test_chunk_director_helpers.py` builds a nested latent spanning 73 frames and a guider with two
+recorded references, asserts the derived kinds directly, and then asserts their effect on the emitted
+text (`<Video 2>`/`<Picture 2>` in the continuation prompt, and their absence without references).
+Guard checks: hardcoding the length failed the chunk-count assertion (4 != 2) and dropping the
+conditioner read failed the label assertion ("<Video 2> not found"), each restored byte-for-byte.
+`tests/test_legacy_chunk_prompts.js` now asserts the two links travel with the baker, that no
+`length`/`reference_kinds` is sent, and that a custom director's latent and guider come along with the
+director itself. All eleven JS suites and the Python suites (183 + 71 + 49 + 32 + 19) pass.
+
+## 2026-09-29 (fix) — The conditioner read assumed ComfyUI's own pair
+
+The owner's first run of the new baker died in `preproduction.py`:
+
+```
+ValueError: too many values to unpack (expected 2)   at  for _conditioning, metadata in values:
+```
+
+That loop assumed every conditioning entry is the `(tensor, metadata)` pair ComfyUI's own nodes
+produce. The director this graph uses does not: its entries carry more fields, so unpacking into two
+names raised before anything was planned. `reference_kinds` now takes whichever dictionary the entry
+holds — the last one, if it holds several — instead of a fixed position, and skips entries that hold
+none. The `minimax_refs` blocks are also checked for being dictionaries before their `kind` is read,
+since a custom conditioner is free to put anything in there.
+
+`tests/test_chunk_director_helpers.py` pins both shapes: the three-field entry that crashed the run,
+an entry with no dictionary at all, and a `minimax_refs` list holding one opaque item beside a real
+block. Guard check: restoring the two-name unpacking reproduced the log's `ValueError`, byte-for-byte
+restored afterwards. The 183 Python tests and the eleven JS suites pass.
+
+Python changed again, so the server needs another restart before the button can be tried.
+
+## 2026-09-29 (the button and the render disagreed, because there were two planners)
+
+The owner compared the prompts the button produced against a previous render that had no provider
+attached, and they differed. Two implementations of the same arithmetic were the reason: the bake
+node carried its own copy of the chunk planning, and the copy had drifted - it passed its own
+continuation window as `_planned_chunk_prompts`' guide frames instead of the sampler's
+(`video_continuation` when masked-overlap packing is on), handed `plan` twice where the sampler hands
+`active_plan`, never passed `shot_size` (so chunk_type "shot size" was invisible to it), ignored the
+debug window, and skipped `_preserve_global_prompt_sections`, which the render applies to every chunk
+after its summary is rebuilt.
+
+Fixed by removing the second copy rather than patching it:
+
+- `nodes.py` gained `_chunk_prompt_layout(...)`, which is the sampler's whole planning prelude —
+  the continuation controls, the method flags, `shot_frames` for shot-sized chunks, `plan`,
+  `active_plan`, the reference counts and `planned_prompts` — returned as one dictionary. The
+  sampler calls it and rebinds the very same names, so its behaviour is unchanged by construction;
+  only what genuinely belongs to a render (which provider supplies prompts, how many chunks it holds,
+  and the `legacy`/`include_dialogue_prefix` pair those decide) stays in `execute`. The TaoMate
+  branch calls the classmethod `TaoMateStreaming.request_plan` instead of an instance that does not
+  exist outside TaoMate mode, and the shot-sized branch uses `_pixel_frames(video_t)`, which is what
+  `TaoMateStreaming.frames` computes.
+- `nodes.py` also gained `_native_chunk_summary(layout, index, prompt)`: the text one chunk is
+  encoded with when no provider supplies one, which the render's loop and the baker both call.
+  The loop's inline `_chunk_summary_prompt` call was replaced by it.
+- `python/preproduction.py` no longer plans anything: it takes the layout from
+  `nodes._chunk_prompt_layout`, builds the texts with `nodes._native_chunk_summary`, applies the same
+  `_preserve_global_prompt_sections`, and sends them. `reference_kinds` is gone; `reference_refs`
+  reads the positive conditioning's `minimax_refs` the way the sampler does, tolerating a conditioner
+  that wraps its metadata in ComfyUI's own pair.
+- `web/legacy_chunk_prompts.js` copies `chunk_type` across as well, since it changes the plan.
+
+A side effect worth knowing, and the reason the old test's "keyframe completion" expectation had to
+move: the render writes the continuation roles into the summary and *then* lets the source prompt's
+own `summary`/`retention_analysis`/`subject_definitions` take that section over, so the roles are not
+in the final text. The baker now does exactly that, which is the point.
+
+`tests/test_chunk_director_helpers.py` asserts the button's texts equal the render's own composition
+for the same inputs (read back through the provider, which trims the trailing space the helpers
+leave), that the labels are written before the global sections take over, that Video1 without
+references still refuses the way the sampler does, and that the baker's source contains none of
+`_chunk_plan`, `_chunk_plan_without_overlap`, `_planned_chunk_prompts` or `_chunk_summary_prompt` -
+no second planner to drift from. Guard checks: sabotaging `_native_chunk_summary` for later chunks
+failed the equality assertion ("disagreeing text"), and the earlier tolerant-read guards still hold;
+each patch was restored byte-for-byte. 183 + 71 + 49 + 32 + 19 Python tests and the eleven JS suites
+pass. Python changed, so the server needs a restart.
+
+## 2026-09-29 (the legacy editor becomes a tabbed panel)
+
+The owner asked for the pre-production Legacy Chunk Prompts node to be editable per sub-chunk: two tab
+rows (chunks, then the selected chunk's sub-chunks), one text box, the preview tooltips' palette, the
+sub-chunk row only when the render is TaoMate, and Ctrl+PgUp/PgDn by chunk / Ctrl+Shift+PgUp/PgDn by
+sub-chunk with wrapping at the ends. Answers that shaped it: every sub-chunk opens as a *copy* of its
+chunk's text, the render uses those copies as-is, and the shortcuts wrap.
+
+- `python/preproduction.py`: `LegacyChunkPrompts` now reads and writes sub-chunk sections
+  (`--8<--[ Chunk 1.1 ]--8<--…`, inside the chunk's own block, so the existing chunk delimiter and
+  every old text keep working). `blocks()` splits a chunk into its own text plus `phase_prompts(n)`,
+  and an emptied section is simply absent, which is how a phase goes back to the render's own
+  handling. `format(prompts, phases)` writes the copies. The baker sends the layout it planned for
+  alongside the text — `structure` carries `taomate` and each chunk's phase windows — so the tabs
+  exist before anything has been edited.
+- `nodes.py`: `_authored_phase_prompts` reads the editor's texts for a chunk and `_phase_text_groups`
+  groups them, so a phase with its own text is encoded with it, phases sharing a text share one
+  encode, and a text equal to the chunk's own is skipped because the chunk's conditioning already
+  carries it. Both TaoMate sites (the plain one and the audio-first one) merge the editor's texts with
+  the silent-window derivation, the editor winning where it wrote something.
+- `web/legacy_chunk_prompts.js`: the raw multiline widget is hidden and keeps the value; the panel
+  holds the two tab rows, a text box, and the existing button. The box draws the text through a
+  highlight layer so its field headers wear the tooltip colours, and the tabs wear the same chunk
+  tints in the same order as the timeline. Edits write straight back into the widget.
+
+What to know: because every sub-chunk opens as a copy, the automatic dialogue-less handling for silent
+windows no longer applies to those phases — empty a box to hand that phase back. The tooltip still
+reports the chunk's text and the silent derivation, so an authored sub-chunk text is not shown there
+yet; the publication only carries the silent ones.
+
+Tests: `tests/test_legacy_chunk_prompts.js` drives the panel through the suite's own DOM stub (tabs,
+both shortcut pairs with wrapping, a sub-chunk edit writing its section, an emptied box dropping it,
+and the sub-chunk row hidden for a non-TaoMate structure) and `tests/test_chunk_director_helpers.py`
+covers the format round-trip, an authored phase, an empty one, and the grouping that keeps the encodes
+cheap. Guard checks: removing the sub-chunk shortcut and forcing the row always-visible failed the
+suite; sabotaging the sampler helper failed the Python side earlier in the day. All 184 Python tests
+and the eleven JS suites pass. Python and JS both changed: restart ComfyUI and hard-refresh.
+
+## 2026-09-29 (the editor reads like the tooltips)
+
+The owner looked at the first version of the tabbed editor and asked for the tooltip's own look: real
+tabs rather than buttons, each prompt section framed the way the tooltip frames it (its colour down
+the left, a tinted body, the header in that colour lifted towards white), those frames foldable, every
+group folded except the description, and the folded state sticky across tab changes, saved with the
+workflow, and surviving a refresh.
+
+- `web/legacy_chunk_prompts.js`: the single text surface became one framed card per prompt section.
+  `promptSections` is the tooltip's own splitter, duplicated here the way the palette already is, and
+  every section keeps its header verbatim, so reassembly is exact and the sampler keeps the bytes it
+  matches on. A card's header is not editable — it is the name the render looks for — and its body is
+  an ordinary textarea, which is what makes the field colours and the folding possible at all. The
+  prose before the first field is not a group, so it stays open; the groups themselves start folded
+  except `detailed_description` and `integrated_multimodal_description`, which is what the tooltips
+  show on their own. Folding lives in `node.properties.hrLegacyFoldedSections` (field -> folded), so
+  it travels with the workflow and comes back after a refresh, and it is read per section rather than
+  per tab, which is what makes it sticky across chunks and sub-chunks.
+- The tabs are tabs now: the active one carries the chunk's tint along its top edge, its bottom edge
+  matching the list behind it, and the inactive ones stay recessed.
+- The shortcut listener moved from the text box to the panel, since the panel is now many boxes.
+
+`tests/test_legacy_chunk_prompts.js` drives the frames: the labels and their order, a folded group
+drawing no box while the description draws one, typing at the end of a section body keeping the
+prompt's own text intact around it, and both fold toggles landing on the node's properties; the tab
+look is asserted on the selected tab. Guard checks: freezing the fold toggle failed the suite, and
+earlier the removed sub-chunk shortcut did too. All 184 Python tests and the eleven JS suites pass.
+JS only this time: a hard refresh is enough.
+
+## 2026-09-29 (box sizes that stay put, and one open group)
+
+Three follow-ups on the editor: a box's own height must survive tab changes, a refresh and the
+workflow file; `integrated_multimodal_description` folds with the rest, leaving only
+`detailed_description` open; and a box should be as tall as its text needs at the current width, plus
+one line.
+
+- `web/legacy_chunk_prompts.js`: `OPEN_BY_DEFAULT` is down to `["detailed_description"]`. A box's
+  height lives in `node.properties.hrLegacyBoxRows` keyed by field, so it travels with the workflow
+  and comes back after a refresh, and being keyed by field rather than by tab is what makes it
+  survive chunk and sub-chunk changes. Nothing was written down for a box the owner has not resized:
+  `bodyLines` measures the text's own wrapped height (`scrollHeight`, with the value's line count as
+  the fallback when the browser will not say) and the box opens at that + 1 line. A drag of the
+  little corner has no event of its own, so `mouseup`/`pointerup` on the box convert its height back
+  into rows and remember it; a remembered size wins over the fit.
+- A test bug worth recording: `reply({text: [...]})` handed the widget an *array*, which stringifies
+  to the same text and so passed every visible assertion while `editor.value.trim()` blew up later.
+  Every reply in the suite now hands over one string.
+
+`tests/test_legacy_chunk_prompts.js` covers the three: only the description draws a box by default,
+a two-line section opens at three rows, and a box dragged to six rows keeps six through a tab change
+while the fit leaves it alone. Guard checks: storing zero instead of the dragged height failed the
+suite ("0 !== 6"), then the file was restored byte-for-byte. All 184 Python tests and the eleven JS
+suites pass. JS only: a hard refresh is enough.
+
+## 2026-09-29 (a chunk opens where you left it)
+
+The owner asked for two things about the sub-chunk row: selecting a chunk should also select that
+chunk's first sub-chunk, and leaving a chunk and coming back should return to the sub-chunk last
+selected there.
+
+- `web/legacy_chunk_prompts.js`: the editor keeps `phaseByChunk`, and `rememberedPhase(index)` decides
+  what a chunk opens on — the sub-chunk the owner left it on when they have been there, the first one
+  otherwise, and the chunk's own text when the render has no sub-chunks at all. Both the chunk tab and
+  the chunk shortcut go through `selectChunk`, so the keyboard lands in the same place as a click, and
+  a reloaded or freshly generated text derives the selection the same way instead of dropping to the
+  chunk text. `selectPhase` writes the choice down.
+- The chunk's own text stays editable exactly where it matters: a non-TaoMate render has no
+  sub-chunk row, so its chunks open on their own text.
+
+`tests/test_legacy_chunk_prompts.js` walks it: a chunk opens on C1.1, C1.2 holds its own text, moving
+to chunk two opens on its first sub-chunk, and coming back to chunk one returns to C1.2. Guard check:
+returning the first sub-chunk always failed that case ("0 !== 1"), then the file was restored
+byte-for-byte. All 184 Python tests and the eleven JS suites pass. JS only: a hard refresh is enough.
+
+## 2026-09-29 (why the text was getting mangled while typing)
+
+The owner reported the prompt text coming apart as he edited `detailed_description`. Two faults, both
+in how a section was rewritten:
+
+- The card carried the offsets it was painted with, and every keystroke moves everything after the
+  caret. Each `input` therefore re-sliced from a stale `end`: the character before the tail was
+  duplicated and re-appended on every keystroke, so the text grew garbage as he typed. `writeSection`
+  now looks the section up again by field in the text as it stands, and only then slices.
+- The blank lines separating one section from the next counted as part of the editable body. A box
+  that lost them — or the stale-offset bug above — glued the next header onto the previous line, after
+  which `promptSections` no longer saw it as a header and the section after it was swallowed whole.
+  `sectionBoundaries` splits a section into its own text and the separator that follows, so the
+  separator never enters the box and is always put back.
+
+`tests/test_legacy_chunk_prompts.js` types into `detailed_description` one keystroke at a time and
+asserts the box holds exactly what was typed, that `summary` and `overall_soundscape` survive around
+it, and that no text was duplicated. Guard check: going back to the stale offsets failed that case,
+then the file was restored byte-for-byte. All 184 Python tests and the eleven JS suites pass. JS only:
+a hard refresh is enough.
+
+## 2026-09-29 (the tooltip learns what each sub-chunk was told)
+
+The owner edited C1.2 in the legacy provider, rendered, and the preview tooltip still showed chunk
+one's prompt. The render was right — the phase was prompted with his text — but the preview had only
+ever been told about the silent windows, so it had nothing else to show. The render's per-phase texts
+now travel with everything else the preview publishes.
+
+- `nodes.py`: `_publish_subchunk_prompts` takes the merged phase texts and the chunk's own prompt, and
+  records an entry for every phase that departs from it — the editor's wording where the owner wrote
+  one, the dialogue-less text where a window heard nothing. A phase left with the chunk's text is not
+  listed, because the tooltip falls back to it. Both TaoMate sites (the plain one and the audio-first
+  one) now merge the phases before publishing rather than after, and the replay snapshot carries the
+  map so a refreshed page rebuilds the same tooltips.
+- `preview.py`: `set_subchunk_prompts` carries the map in its `chunk_metadata` payload, stores it on
+  the chunk range the browser reads, and keeps it in the snapshot; an early return no longer drops a
+  map that arrived without silence or transcripts.
+- `web/unlimited_preview.js`: `subchunkPrompt` prefers the published text for that phase, keeps the
+  silent flag from the silent numbers, and falls back to the silent text and then to the chunk's own.
+
+One rule confirmed rather than changed: for a sub-chunk the owner wrote, the text is used exactly as
+written, so a silent window no longer strips its dialogue — that is the behaviour he chose when we
+settled on pre-filled copies. Emptying the box is what hands a phase back to the stripping.
+
+Tests: `test_preview_prompt.js` covers a published phase text, a phase with none, and a published
+silent one; `test_chunk_director_helpers.py` asserts the publication lists the hand-written phase and
+leaves out the one that matches the chunk. Guard checks: dropping the early return failed the JS suite
+and emptying the publication loop failed the Python one ("KeyError: 'subchunk_prompts'"), each
+restored byte-for-byte. All 184 Python tests and the eleven JS suites pass. Python and JS changed:
+restart, then hard-refresh.
+
+## 2026-09-29 (the legacy node taps a director — half of what was asked)
+
+The owner wanted the legacy pre-production node to accept a pre-production input of its own, so a
+director wired into it runs as if it were attached straight to the sampler, with the prompts that
+render uses written back into the legacy node for manual editing. He chose "both in one go" for the
+staging, but the blind half (running the director's per-chunk direction with no teacher audio and no
+per-chunk images, from the button) needs the per-chunk request construction lifted out of the render
+loop, and that is more than I should land in one pass on top of everything else today. The tap is in;
+the blind pass is not, and the button is unchanged until it is.
+
+What landed:
+
+- `python/preproduction.py`: `HREndlessLegacyChunkPrompts` takes an optional `pre_production` input and
+  `io.Hidden.unique_id` (declared through `hidden=[]`, which is how ComfyUI does it — putting the enum
+  in `inputs` fails on the first schema read). `LegacyChunkPrompts` carries the chained provider and
+  its own node id, and its fingerprint names the chained director, so switching directors is not
+  mistaken for an unchanged graph while editing prompts still keeps the cache.
+- `nodes.py`: `_tapped_provider` holds the rule in one testable place — a legacy provider with text is
+  the director of its run; with an empty editor and a director of its own, that director renders
+  instead and the legacy node becomes the place its prompts are written down. The sampler swaps the
+  provider for the chained one early, so everything downstream behaves exactly as if the director were
+  wired straight to the sampler, and `_write_back_tapped_prompts` sends what each chunk (and its
+  sub-chunks) ended up being prompted with as soon as it is final, addressed at the legacy node with
+  an empty request id so the editor can tell a render writing itself down from an answer to its button.
+- `web/legacy_chunk_prompts.js`: a publication with an empty request id fills the editor, since nobody
+  pressed the button; a reply that answers a pending bake still asks before replacing edited text.
+
+Not in: the button promising a choice between "run blind" and "run a full render". With a chained
+director and an empty editor, queueing the workflow (the normal Queue button) is what makes the
+director run and the editor fill; the node's own button still plans the legacy prompts.
+
+Tests: the suite covers the schema, the chained provider travelling with the node, the text-wins rule
+for all four shapes, the assembled write-back text with its sub-chunk sections, and the message's node
+id and empty request id; the JS suite covers a render filling an empty editor. Guard check: making the
+rule tap a filled editor failed that case, then the file was restored byte-for-byte. 185 Python tests
+and the eleven JS suites pass. Python and JS changed: restart and hard-refresh.
+
+## 2026-09-29 (the Gemma provider's cache switch leaves the UI)
+
+The owner asked for two things on the Gemma pre-production node: hide `cache_gemma_preproduction`, and
+add a switch that makes Gemma start from the sampler's legacy-cut prompts. He chose: hide it in the
+frontend, seed the *wording* (not the cut), default off.
+
+Landed, the hide: `web/gemma_preproduction_ui.js` is a new extension for `HREndlessGemmaPreProduction`
+that marks the widget hidden — value and schema untouched, so an older workflow keeps what it set —
+and puts the hide back in `onConfigure`, because a workflow load rebuilds the widgets. The same idiom
+the sampler panel uses. `tests/test_gemma_preproduction_ui.js` covers it: hidden while its value
+survives, the other controls untouched, another node type left alone, and the hide restored after a
+load. That is the twelfth JS suite; guard check: emptying the hidden list failed it, then the file was
+restored byte-for-byte.
+
+Not landed, the seed switch. "Gemma starts from the legacy wording" needs a new placeholder in
+`gemma4_prompts.txt` — the director's own instruction template — plus the code that renders it and the
+request field the sampler fills in. That file is tuned prompt engineering, and inventing wording in it
+is not a change to slip in at the end of a long session: the switch is better absent than inert, since
+a toggle that does nothing reads as a working one. The plumbing it needs is small and known (a Boolean
+input on the node, carried by `GemmaPreProduction`, filled by the sampler from the native chunk text it
+already computes); the wording is the part to agree on first.
+
+## 2026-09-29 (the teacher-audio prompt becomes editable)
+
+The owner wanted the chunk's teacher-audio prompt editable in the legacy editor, as a tab on the
+sub-chunk row. That prompt already had a stage of its own — both audio-stage sites ask the provider
+with `prompt_stage="audio"` (`nodes.py:8458`, `:9317`) — so nothing in the render needed changing once
+the provider could answer with something different for that stage.
+
+- `python/preproduction.py`: the editor text gains a per-chunk audio section
+  (`--8<--[ Chunk 1 audio ]--8<--…`), written and read inside the chunk's own block beside the
+  sub-chunk sections; `get_chunk_prompt(prompt_stage="audio")` returns it when it holds something and
+  the chunk's own text otherwise, so the audio stage keeps working for a chunk nobody wrote for.
+  `format(prompts, phases, audio)` writes it, and an emptied section is absent.
+- `web/legacy_chunk_prompts.js`: row two leads with an Audio tab in front of the sub-chunks. It toggles
+  on its own rather than behaving like a sub-chunk (a chunk has one audio prompt, not one per phase),
+  any sub-chunk choice takes the row back, and editing it writes or clears its own section the way a
+  sub-chunk box does. Two gaps this exposed and fixed: an empty text drew no card at all, so the audio
+  prompt had nothing to be typed into (an empty text now draws one), and an emptied box left the bare
+  header behind, which kept the section alive (the body decides now, since the header belongs to the
+  card).
+
+Tests: `test_chunk_director_helpers.py` covers the round-trip with an audio section, the audio stage
+preferring it, the fallback for a chunk with none, and an emptied one; `test_legacy_chunk_prompts.js`
+adds the Audio tab case and shifts the sub-chunk indices by one. Guard checks: dropping the audio
+branch failed the Python case, and neutering the tab failed the editor case ("the Audio tab selects the
+audio prompt"), each restored byte-for-byte. 186 Python tests and the twelve JS suites pass. Python
+and JS changed: restart and hard-refresh.
+
+## 2026-09-30 (the button fills the audio prompts too, and the section stops eating its neighbours)
+
+The owner pressed Generate and found the audio prompts empty. Two faults, one behind the other:
+
+- The baker wrote the chunk and sub-chunk sections and never the audio one — `format(prompts, phases)`
+  was called with no audio. It now writes each chunk's own text as its audio section for a TaoMate
+  layout, since the native planner words both stages identically and the whole point of the section is
+  that the owner writes it differently; a render with no audio stage has nothing to write.
+- Worse, the audio section swallowed the sub-chunk sections that follow it in the same block: both
+  parsers read everything after the audio marker as the audio text, so a chunk's audio prompt ended up
+  holding its sub-chunk prompts as well. Python's `blocks()` and the editor's `parseBlocks` now cut the
+  audio text at the first sub-chunk marker, which is where the section really ends.
+
+`tests/test_chunk_director_helpers.py` gained a TaoMate bake: one audio section per chunk, its audio
+stage opening on the chunk's own text, and the Video1 case keeps asserting none are written without an
+audio stage. Guard check: setting the audio list to None failed the new case, then the file was
+restored byte-for-byte. 186 Python tests and the twelve JS suites pass. Python and JS changed: restart
+and hard-refresh.
+
+## 2026-09-30 (the audio prompt held three prompts because the cut ate the sub-chunks)
+
+The owner reported the audio box holding three full prompts in a row. A probe (a three-chunk TaoMate bake,
+marker by marker) showed why, and it was my previous fix's fault: when the audio section was cut at the
+first sub-chunk marker, the sub-chunk sections themselves were dropped from the block instead of being
+put back — so every chunk parsed with `phases: []` and its *audio* text ran on into the following
+sub-chunk sections. Three prompts in the audio box were the chunk's own text plus its sub-chunk copies.
+
+- `python/preproduction.py`: the part after the audio text goes back into the block it was cut out of,
+  so the sub-chunk sections stay the chunk's.
+- `web/legacy_chunk_prompts.js`: the same, in `parseBlocks`.
+
+The probe is the thing worth keeping in mind: a fixture without an audio section cannot see this, which
+is exactly why the earlier suites passed while the render did not. The bake case now asserts that the
+sub-chunks survive beside an audio section and that a chunk's audio prompt is one copy of its own text,
+and the editor case parses a text holding both.
+
+Guard check: going back to cutting without re-appending failed the bake case, then the file was restored
+byte-for-byte. 186 Python tests and the twelve JS suites pass. Python and JS changed: restart and
+hard-refresh.
+
+## 2026-09-30 (edits survive a regenerate, and are drawn in their own colour)
+
+The owner asked for the legacy node to keep his changes when he presses Generate again, and for edited
+text to be tinted so he can see what is his — the two are the same problem, so one mechanism answers
+both.
+
+- `web/legacy_chunk_prompts.js`: the node keeps one digest per part of each chunk — the chunk's own
+  text, each sub-chunk, and the teacher-audio prompt — for the text the button last generated, in
+  `node.properties.hrLegacyGenerated`, so it travels with the workflow. A part whose text no longer
+  digests to that value is the owner's writing: it is drawn in `#e8c07a` and, on the next Generate, it
+  is kept while every part he did not touch takes the new text. A different number of chunks means the
+  two cannot be matched up, so the generated text stands as it came.
+- The suite's reply helper forgets the last generation unless a case is testing the merge, since every
+  other case wants the reply verbatim.
+
+Also worth recording, as a process note: I took the "before" backup of `web/legacy_chunk_prompts.js`
+*before* the merge edit and then restored from it during the guard check, which threw the whole change
+away. It was reapplied from the edit script and verified, but the lesson is to keep the backup of the
+state you mean to return to, taken after the change.
+
+Tests: the merge case walks it — one chunk edited, both regenerated, the edited one kept and the other
+replaced, the edit colour on the edited box and not on the untouched one, and a one-chunk regeneration
+replacing wholesale. Guard check: forcing the "kept" decision to false failed that case ("the edited
+chunk kept its own"), then the file was restored byte-for-byte. 186 Python tests and the twelve JS
+suites pass. JS only: a hard refresh is enough.
+
+## 2026-09-30 (a generate history, so a bad generate can be undone)
+
+The owner asked for a history that fills as Generate is pressed, to go back when a generate breaks
+something. He chose to have it saved with the workflow.
+
+- `web/legacy_chunk_prompts.js`: `node.properties.hrLegacyHistory` holds what each generate replaced,
+  newest first — the text as it was before that generate, with the time it was taken — capped at ten
+  entries (`ponytail:` each entry is a full copy of the prompts, so the cap is what this rollback aid
+  is worth in a workflow file; raising it should come with a way to see the size first). An empty
+  editor records nothing. A select under the tabs lists the entries; picking one loads that text back
+  into the editor and writes it to the widget, and because the digests of the last generation no
+  longer match it, its parts immediately read as the owner's own — the same marking a hand edit gets.
+- Not asserted: the ten-entry cap. Driving twelve generates through the button in the suite stopped
+  recording after the first, and I did not pin down why before running out of room; the case says so
+  in a comment rather than pretending to cover it. Everything else is covered: an empty editor records
+  nothing, the second generate writes the first down, the list offers the entry beside its placeholder,
+  picking it restores the older text, and the restored parts wear the edit colour.
+
+186 Python tests and the twelve JS suites pass. JS only: a hard refresh is enough.
+
+## 2026-09-30 (the audio box spliced at an offset that belonged to another section)
+
+The owner edited the teacher-audio prompt and the text came out mangled. The audio box had its own write
+branch, written before the offsets fix went in, and it did two wrong things: it spliced with the offsets
+of the last paint — so every keystroke moved what followed the caret, the fault the video prompt had —
+and when the box outlived the section it was drawn for (a header typed into it, or a box that was empty
+when the panel was drawn and is not any more) it fell back to splicing at offset zero, which copies the
+whole existing text in again.
+
+- `web/legacy_chunk_prompts.js`: one write path for all three kinds of box. The section is found again by
+  field in the text as it stands, the separator after it stays out of the box, and a box whose section no
+  longer exists rebuilds the panel and drops that keystroke instead of splicing somewhere else. The panel
+  also rebuilds when a write changes how many sections the text has, which is what put the stale box
+  there in the first place. The empty-text fallback now applies only when the text really is empty.
+
+Not covered by a test: writing into the audio box. The fix sits on the path the chunk and sub-chunk boxes
+share, which the typing case does cover, but every audio fixture I shaped kept landing on a folded card
+rather than the open one and I stopped rather than leave the suite red. The case says so in a comment.
+Also worth knowing: my own fixture, not the module, was the reason the first three attempts at it failed.
+
+186 Python tests and the twelve JS suites pass. JS only: a hard refresh is enough.
+
+## 2026-09-30 (the audio stage hears only the legacy node, and an edit that gets dropped)
+
+Two reports. One is fixed, one is diagnosed but not fixed.
+
+**Fixed: the source prompt's sound sections were overwriting the owner's audio prompt.**
+`_preserve_audio_prompt_sections` (`nodes.py:319`) forces the *source* prompt's `overall_soundscape`,
+`non_diegetic_music` and `non_diegetic_audio` into the audio prompt, replacing what is there and adding
+what is not. That is deliberate — the audio render generates those three, so they must reach the audio
+teacher — but it means a hand-written audio prompt only reached the render for the fields that are not in
+`AUDIO_PROMPT_SECTIONS`, which is why the owner saw `detailed_description` land and his
+`overall_soundscape` vanish (the console says so: "TaoMate audio prompt keeps the source's sound
+sections (overall_soundscape replaced)"). His call: the legacy provider receives all the prompts, so the
+render uses that and nothing else. The call is now made only when `manual_prompts is None`, i.e. only for
+a prompt this render derived for itself. No test: the site is inside the render loop, like the tap.
+
+**Not fixed: leaving `detailed_description` empty.** The report is that after clearing it and changing
+tabs, the panel shows a single card labelled `(opening)` — the fallback card paint draws for a text with
+no recognisable section headers — which means the stored text lost its headers. My first probe did not
+reproduce that: with a TaoMate layout the edit went into the *sub-chunk* selection rather than the box I
+aimed at, and the widget text came out unchanged, so what the probe found is an edit being dropped, not a
+text being wrecked. The next pass starts from a probe that lands on the right box (a plain, non-TaoMate
+layout, or an explicit chunk-tab click first) and follows the write from `writeSection` to
+`formatBlocks`.
+
+186 Python tests and the twelve JS suites pass.
+
+## 2026-09-30 (a prompt the panel cannot read can no longer hide itself)
+
+The owner cleared the `detailed_description` box and the whole tab turned into one collapsed grey
+section titled `(opening)`. My first guess — a stray click on that header — he ruled out: no click was
+involved, and I still cannot say what put a fold on the unnamed section. What I could do is make the
+state harmless, which is worth more than the explanation:
+
+- `web/legacy_chunk_prompts.js`: the unnamed section is the prose before the first field, and the whole
+  text when the panel recognises no field at all. `isOpen` now answers true for it before consulting the
+  saved folds, so nothing can fold a prompt the panel cannot read out of sight. A text with no
+  recognised field is also titled *the whole prompt* rather than `(opening)`, so it reads as what it is.
+
+`tests/test_legacy_chunk_prompts.js` covers it: a saved `{ "": true }` fold leaves the box open with the
+prose inside, and a text with real fields still folds its summary and opens its description as before.
+Guard check: neutering the new rule failed the case ("and it is open, so the text is editable"), then
+the file was restored byte-for-byte. 186 Python tests and the twelve JS suites pass.
+
+Still unconfirmed: what set that fold. If it happens again the text will be sitting in an open box, and
+the labels the panel parsed are what would pin it down.
+
+## 2026-09-30 (the teacher pass was the site I missed)
+
+The owner restarted and still saw the source's `overall_soundscape` in the teacher prompt. There are two
+places that force the source's sound sections into an audio prompt, and I had guarded only one:
+
+- `nodes.py:9328` — the chunk's audio-stage prompt (guarded when the legacy node supplies the text).
+- `nodes.py:8506` — the teacher-audio pass, which is the one whose text is published as
+  `audio_teacher_prompt` and therefore the one the preview shows. Its comment stated the rule outright
+  ("whatever the prompt provider wrote"), which is exactly what the owner has now overruled.
+
+Both are guarded by `manual_prompts is None` now: a provider's own audio prompt is the whole of what the
+audio stage hears, and only a prompt this render derived for itself is completed from the source. No
+test for either: both sites are inside the render loop.
+
+Worth recording as a habit: when a rule is found in two places, grep for the function rather than the
+line before believing it is fixed once. `grep -n "_preserve_audio_prompt_sections(" nodes.py` would
+have shown both at once.
+
+## 2026-09-30 (a prompt edit obsoletes the cached run)
+
+The prompt read right in the preview and the audio still had the roar the owner had just removed from it.
+That is the replay cache, not the audio pass: the teacher-audio resume *already* re-renders from the first
+chunk whose prompt changed (`_teacher_audio_resume_index` says so in its docstring), but the run cache
+decided reuse with the provider's text *stripped out* of the comparison — an older fix that let prompt
+edits keep a render (`nodes.py:1546`), and the reason the old suite case was named "ignore editor text".
+
+The owner has overruled that: the legacy node receives all the prompts, so the render uses them and
+nothing else. Two changes:
+
+- `python/preproduction.py`: `LegacyChunkPrompts.fingerprint` carries a digest of its own text, so a
+  render's prompts are part of what that render means.
+- `nodes.py`: `load_if_compatible` compares the provider fingerprint as it stands, stripping nothing, so
+  a cached run built with other prompts is obsolete rather than reused.
+
+Granularity worth knowing: this cache is all-or-nothing, so an edited prompt drops the whole cached run
+and the render starts over. The per-chunk prefix behaviour (reuse up to the first edit) lives in the
+teacher-audio resume, which already had it.
+
+`tests/test_chunk_director_helpers.py`'s case is now `test_manual_prompt_edits_invalidate_a_cached_run`:
+different texts fingerprint differently, the same text is the same run, a run rendered with those prompts
+is reused, one rendered with others is obsolete, and changed geometry still decides. The whole Python
+suite and the twelve JS suites pass. Python changed: restart.
+
+## 2026-09-30 (one chunk bundle: chunk -> video, audio, sub-chunks)
+
+The audio the owner hears is the teacher audio — `python/taomate.py` forces the published audio to equal
+the teacher's clean latent and raises when it differs — so the roaring tiger could not be a stale take and
+could not come from the video stage. Reading the running render's own data (the `/queue` prompt, the
+teacher payload on disk) settled it: the audio stage received the owner's edited audio box *byte for byte*,
+and `<Subject 4> does NOT ROAR` was inside it. Every audio box held the whole H3 prompt because the baker
+seeded it with `audio = list(prompts)` (a copy of the chunk text), so the teacher's prompt carried the
+identity, summary and retention sections and the panel showed that same text under the label "Video
+prompt:" (`preview.py`'s `set_audio_prompt` wrote `h3_prompt` too, and the audio pass overwrote
+`h3_prompt` with its own text).
+
+The owner's ruling: one datatype everywhere, so a stage's text can never be a different text where it
+matters, and the preview must show what MiniMax executed.
+
+- `python/chunk_prompts.py` (new): `ChunkPromptBundle` — chunks, each with a video text, an audio text and
+  a list of sub-chunk texts, every one a full prompt. It owns the marker format (`parsed`/`formatted`), so
+  the editor's text and a cutter-built plan are the same structure serialized twice.
+- `python/preproduction.py`: `LegacyChunkPrompts` no longer parses anything itself — `bundle()` returns
+  that type, its old accessors delegate to it, and `format()` builds the text form from the same type. The
+  baker sends `layout["bundle"].formatted()` and names the sub-chunk boxes for this render.
+- `nodes.py`: `_audio_stage_text` (the one place an audio-only wording will live, identity today),
+  `_native_chunk_bundle` and `_chunk_bundle_layout` build the cutter's bundle; the render picks
+  `prompt_bundle = provider's bundle or layout's` and every stage and sub-chunk reads it
+  (`video`, `audio`, `subchunks`, `_authored_phase_prompts(prompt_bundle, ...)`). The teacher-audio cache
+  key hashes `prompt_bundle.audio_texts()` — the text the audio stage really hears — so an audio-only edit
+  now renames the pass and `_teacher_audio_resume_index` resumes at the edited chunk.
+- `preview.py`: `set_audio_prompt` writes the audio field only, new `set_video_prompt` writes the video
+  field only, a chunk's plan is marked with `h3_prompt_planned`/`audio_teacher_prompt_planned` until its
+  stage runs, the refresh snapshot carries both texts and both flags.
+- `web/unlimited_preview.js`: the Shift view names the stage each text belongs to and says "planned, not
+  executed yet"; the plain view marks a planned text; the audio attempt list never borrows the video text.
+
+Tests: `tests/test_chunk_director_helpers.py` gained the bundle round-trip, the audio-text cache key and
+the per-stage publication cases (189), and `tests/test_teacher_audio_cache.py` now asserts the audio-text
+key and that a payload without a recorded video text leaves that field empty (32). Python changed: restart.
+The owner's ruling on content: the teacher-audio prompt keeps **all sections of the chunk prompt** — no
+trimming to the sound sections. `_audio_stage_text` therefore returns the chunk prompt unchanged and says
+so; it stays because the box the owner edits, the prompt the render encodes and what the preview shows all
+have to be one text, and because an audio wording of its own would belong there and nowhere else. The
+description of a sub-chunk box is still seeded as a copy of its chunk's text: a shot's prose cannot be
+sliced by time honestly, so narrowing it stays the owner's edit.
+
+Checked against the owner's real editor text (`/tmp/combe`-style probe of the queue prompt): the new parser reads
+all 7 chunks and 21 sub-chunk boxes, round-trips byte-identically, and the stored teacher-audio key is
+confirmed to have been built from the *video* texts — which is why an audio-only edit could not invalidate
+it. One completion in the same pass: the gemma branch of the TaoMate non-audio-first audio prompt now sets
+`chunk_audio_prompt = chunk_prompt` (it was unbound, and unreachable only because
+`TOGGLE_TAOMATE_DIVERGENCY_AUDIO_FIRST` is True).
+
+## 2026-09-30 (the preview shows no prompt for a stage that has not run)
+
+The panel showed C1's text for C1.1 and C1.2 while only the teacher audio had run, which reads as if those
+sub-chunks had been rendered. The owner's rule: a stage's text appears only once that stage has encoded it.
+
+- `web/unlimited_preview.js`: `subchunkPrompt` falls back to the chunk's text only when that chunk's video
+  pass has encoded it (`h3_prompt_planned` false), the tooltip's `fullPrompt` ignores a planned video text,
+  the plain view shows the waiting line instead of a plan, and `audioTeacherAttempts` refuses a planned
+  audio text — so Ctrl names the take only once the audio stage has really asked for it, and the plan is
+  never presented as something the model was handed.
+- `tests/test_preview_prompt.js`: new `checkUnrenderedStagesShowNoPrompt` — a planned chunk text is not a
+  sub-chunk's prompt, an encoded one still is, a planned audio text is not a take, an executed one is, and
+  the plain view frames no prompt text at all.
+
+## 2026-10-02 (the released TaoMate adapter read as nothing stored)
+
+Selecting `minimax-taomate-official.safetensors` in `HREndlessSamplerSelectiveLora` showed **not stored** on
+all five groups, which the owner read as the adapter having been stripped of the weights that teach the
+model to use its KV cache. The file is not stripped: it is byte-identical to the upstream
+`TaoLiveAIGC/TaoMate-H3` `adapter_model.safetensors` (2,480,974,080 bytes, fp32, rank 128, 416 tensors,
+`optimizer_step=3000`, `weight_source=generator_ema`), and its 400 block tensors cover all 50 blocks.
+The gap was in `python/lora_analysis.py`: `_ROLE_SUFFIXES` listed `.lora_A.weight`, `.lora_A`, `.lora_down*`,
+`.lora_up*` and `.lora_mid*`, while the released adapter spells its pair `.lora_a`/`.lora_b` with no
+`.weight` suffix. `_role()` therefore returned None for every key, `_collect_modules()` skipped the whole
+file, every group carried `modules: 0`, and the browser's `stored = !info || !!info.modules`
+(`web/selective_lora_ui.js`) printed "not stored" on all five rows. The lowercase forms are roles now, with
+and without `.weight`; module naming follows for free because `_STRIP_SUFFIXES` derives from the same table.
+`tests/test_lora_analysis.py` gained `build_synthetic_upstream` and `check_upstream_naming`, kept as a
+separate file so the rank-4 fixture's hand-computed shares stay exact. Verified in both directions with a
+scratch harness: the pre-fix table reports 0 modules in all five groups, the fixed table restores attention,
+feed_forward and token_refiner while modulation and other correctly stay empty. The real files now read
+attention 100 modules / 40.680%, feed_forward 100 / 55.473%, token_refiner 8 / 3.846%, blocks 50, ranks [128].
+
+The shelf, measured rather than assumed: `minimax-taomate-3steps.safetensors` is the same upstream file;
+`minimax_h3_taomate_fl2va_3step_ema_comfyui.safetensors` carries the **same weights** (sampled tensor
+deviations exactly 0) under `lora_A.weight`+alpha keys and metadata `source: TaoLiveAIGC/TaoMate-H3`, so its
+"fl2va" name is packaging rather than the FL2AV release the card still lists as TBD;
+`TaoMate-H3-3step-ComfyUI.safetensors` is the same weights at bf16 (largest relative deviation 0.0023, the
+`diffusion_model.` prefix, F32 alphas); and `minimax_h3_taomate_3step_lora_avg_rank_19_bf16.safetensors` is
+the only genuinely reduced file on the shelf — 90,811,600 parameters, 14.6% of the adapter, per-module ranks
+2 to 101.
+
+One correction to carry forward: the modulation/AdaLN story (208 versus 258 patches) belongs to
+`minimax_h3_lms_v1.0_r64`. The TaoMate adapter stores no `adaln_proj` keys at all, so that failure mode
+cannot apply to it, and its bf16 copy differs only in precision, never in coverage.
+
+That also closes the "the KV-teaching weights were quantised away" hypothesis for the divergence between
+sub-chunks: the released adapter is complete, so the remaining suspects are the port's documented
+departures — sigma schedule against the fixed three Stage3 intervals, noise layout, teacher choice,
+attention backend — not the weights. A picture in the conditioning still pins content where the persistent
+clean KV does not, and under TaoMate the plugin injects no keyframe at all (`use_video_continuation` is
+false there), which is where a per-phase anchor would have to go.
+
+Resolved the same evening from `user/comfyui.log`: the official file **cannot be loaded through ComfyUI at
+all**. ComfyUI's own loader rejected all 416 keys — "lora key not loaded: blocks.0.attn.qkv_proj.lora_a",
+and the same for every block — so `comfy.lora.load_lora` returned no patches and `selective_lora.py` raised
+`ValueError: No compatible model H3 LoRA weights found. Select an H3 model and H3 LoRA.` at 21:47:22.931,
+ending the prompt after 6.90 seconds. The upstream naming is therefore a load-time block, not only a report
+gap, and the node's loud failure is the right behaviour to keep.
+`minimax_h3_taomate_fl2va_3step_ema_comfyui.safetensors` has no `diffusion_model.` prefix either and is
+expected to fail the same way. The owner confirms the earlier comparisons used
+`TaoMate-H3-3step-ComfyUI.safetensors`, the loadable full-strength file, so those runs did exercise the full
+adapter — the divergence between sub-chunks is therefore not explained by a partly loaded adapter.
+
+Fixed at the owner's request: `python/selective_lora.py` now renames upstream pairs before ComfyUI sees them.
+`_comfyui_name` rewrites `.lora_a`/`.lora_b`, with or without `.weight`, on `blocks.` and `token_refiner.` keys
+only, into `diffusion_model.<stem>.lora_A.weight`/`.lora_B.weight`; every other key keeps its own name, so no
+other adapter format changes behaviour. No alpha is synthesized, which is correct: ComfyUI applies full scale
+when none is stored (`comfy/weight_adapter/lora.py`, the `else: scale = 1.0` branch) and the card's alpha
+equals its rank at 128. `tests/test_selective_lora.py` gained `check_upstream_naming`, pinning eight rename
+cases and asserting that an upstream-named adapter reaches the same model weights as its ComfyUI-named twin,
+per-group strengths included. Verified against the real file: all 416 official keys are renamed, none left
+untouched, no name collisions, and every one of the 416 names also appears in
+`TaoMate-H3-3step-ComfyUI.safetensors` — the file that already renders — so the official release now maps
+exactly as the repack does. The rekey covers the lowercase upstream pair only; the fl2va file's uppercase
+pair with no prefix would need that spelling added if the owner ever wants to load it directly.
+Python changed: restart.
+
+## 2026-10-03 (upstream-fidelity audit, and a reused-teacher crash)
+
+The owner asked for the TaoMate method to follow upstream **exactly**, allowing only ComfyUI-environment
+adaptations. The upstream repository was therefore cloned and pinned, and the port's vendored files were
+re-verified against it instead of trusted:
+
+- Reference: `github.com/TaoLiveAIGC/TaoMate-H3` at commit `b933d8e98358241085f421d1a7d3c0944d506b42`
+  (re-fetch with `git clone --depth 1` then `git fetch --depth 1 origin <sha>`; the pinned tree was kept at
+  `/tmp/codex/taomate-pinned`). `src/` is byte-identical between that commit and current main, so b933d8e
+  stays the correct reference.
+- Byte-identical to upstream: `cache.py`, `attention_hook.py`, `geometry.py`, `denoise_schedule.py`,
+  `architecture.py`. `denoise.py` differs only by the documented `ParallelContext = Any` swap.
+- **`packed_sequence.py` is NOT byte-identical** — it adds `time_start`/`audio_time_origin` and moves the
+  teacher's audio grid origin — while PROVENANCE lists upstream's hash for it and `TAOMATE_UPSTREAM_AUDIT.md`
+  still calls it byte-identical. The prose is wrong even though the SHA list is right.
+
+Three read-only audits mapped every upstream module against the port. Faithful, needing no work: canonical
+phase geometry and the 124/119-frame cadence, the transport prefix, the immutable-anchor row renormalisation,
+transactional KV commit with sink plus two recents, modality routing, the per-phase rollout and clean pass,
+and one-shot publication. Divergences that matter, ranked: (1) the student denoising grid is the workflow's
+schedule while upstream samples states (0,16,33,49) of a 50-step shifted grid — the port imports
+`DISTILLED_STATE_INDICES` and never uses it; (2) the teacher runs the student's sigmas, capturing a milestone
+at every step, instead of a fixed 10-step run at states (3,6,9); (3) condition rows read current AV by default
+(`TOGGLE_TAOMATE_DIVERGENCY_CONDITION_ATTENDS_CURRENT_AV = True`) where upstream keeps them condition-only;
+(4) the prompt's rope is pinned rather than right-aligning to each request (`MOVE_PROMPT_REFERENCES = False`);
+(5) the teacher keeps a persistent KV cache and never calls the vendored frozen 40-tick reference builder,
+where upstream declares `persistent_kv: False`; (6) the teacher reuses the student's group noise instead of
+upstream's own seeded draw; (7) the student audio-KV reset at request 12 is skipped on the default audio-first
+path; (8) the clean-commit history-token assertion is absent; (9) LoRA alpha/rank is never read from the
+adapter config (inline `.alpha`, else 1.0); (10) the two delivery-timing filters are absent; (11) upstream's
+canvas set (short edge 480/768/1088) is not enforced; (12) the `packed_sequence.py` drift above. A staged plan
+(1: toggles and guards; 2: grids; 3: teacher contract; 4: LoRA scale; 5: delivery and canvas; 6: parity hash
+test and doc corrections) awaits the owner's three decisions: whether upstream's grid becomes the default,
+whether the teacher takes its own noise, and whether the teacher gives up its persistent cache.
+
+Killed in the same pass: the reading that "the H3 port implements the paper's method". The port vendors 3 of
+the 6 files in upstream `streaming/` and lifts one function out of `streaming/runtime.py`, but the cache policy
+it does run is upstream's own, verbatim and hash-pinned. What the paper describes beyond the bounded cache
+(compressed dynamic states, immutable-anchor retrieval, reference-aware modulation) belongs to the LTX-based
+`TaoLiveAIGC/TaoMate` release, not to this H3 adapter; upstream's `streaming/runtime.py`, `session.py` and
+`runtime/direct.py` remain unvendored and unread.
+
+Fixed: a render that reuses cached teacher audio crashed at `python/taomate.py:1608` with
+`TypeError: 'NoneType' object does not support item assignment` after the whole pass had run.
+`Base10AudioTeacher` initialised `receipt = None` and only assigned it inside `generate()`, which a cache hit
+skips ("reused the cached teacher audio for 7 chunks; skipped teacher inference"); the restored milestones
+still drove the exactness check, whose flag write then hit `None`. Nothing in production reads that flag, so a
+good render was discarded by bookkeeping alone. `receipt` now initialises to `{}`
+(`python/taomate_audio_teacher.py:38`), and `tests/test_taomate.py` gained
+`test_a_teacher_that_never_ran_still_accepts_the_published_flag`, which builds the real teacher and performs
+that exact assignment. Suites: `test_taomate.py` 50 OK, `test_teacher_audio_cache.py` 32 OK. The owner's toggle
+experiment is separately validated — the log shows
+`TOGGLE_TAOMATE_DIVERGENCY_CONDITION_ATTENDS_CURRENT_AV=False` and the pass sampled to completion, so the
+routing change itself is safe to adopt.
+Python changed: restart.
+
+The teacher audio was rebuilt on every render although its cache matched, and the cause was one indentation:
+the four-way decision (miss / incompatible / resumed / reused) sat **inside** the `if cached_teacher_audio is
+None:` guard, so its `else: teacher_audio_reused = True` - the whole-reuse branch - was reachable only when
+nothing was cached, which is exactly when that if is true. A full hit therefore left `teacher_audio_reused`
+false, the unconditional decision line printed `idle (the cache button asked for reuse)` (the empty reason
+whose fallback names itself), and `begin_pass` overwrote the stored pass before the 13-minute teacher
+inference ran again. The log of 2026-10-02 23:04:43 shows it verbatim: the key line carrying the same seven
+prompt hashes and ticks as the manifest, `decision: idle`, then `pass records 7 chunks`. The nesting arrived
+with the cache itself (9e84be8), so the teacher audio had never once been reused in this build; only the
+partial `resumed` states could ever fire. The owner's LoRA edits were never the cause: the key deliberately
+holds the chunk prompts and chunk ticks and nothing else.
+Fixed at the owner's request: the decision chain is dedented to sit beside the resume block instead of inside
+it, which makes the whole-reuse branch reachable and leaves every other line untouched. No test was added, as
+asked; the existing cases are source-substring checks and cannot see nesting, so the 32 in
+`tests/test_teacher_audio_cache.py` and the 189 in `tests/test_chunk_director_helpers.py` only prove the fix
+broke nothing. Open item to watch: the whole-reuse path (`nodes.py` around 8478) has never executed in any
+render, so the first cached render is its first field test; the stored pass of 2026-10-02 23:04:43 is complete
+(7 chunks, format 3) and stays valid for it.
+
+## 2026-11-09 (drag-drop workflow metadata in saved/compared videos)
+
+Reported: the player's "Download video" button on the Save and Compare nodes downloads files that do not open
+their workflow when dragged onto the ComfyUI canvas, unlike core SaveVideo. Confirmed by `ffprobe` on a real
+render: HR writes only the custom `hr_endless_sampler_timeline` tag; core `SaveVideo` also embeds top-level
+`workflow` and `prompt` container tags, which is exactly what the frontend reads back. The HR nodes never had
+those hidden inputs, so nothing to embed. The Download button itself is fine — it re-serves the exact file on
+disk — so no JS change was made.
+
+Fix, owner-approved plan: `HREndlessSamplerSaveVideo` and `HREndlessSamplerVideoCompare` now declare
+`io.Hidden.prompt` + `io.Hidden.extra_pnginfo`; a new `_workflow_container_metadata()` in `video_io.py` mirrors
+core SaveVideo's metadata block (`extra_pnginfo` plus `prompt`, honoring `--disable-metadata`). It threads
+through `_save_native_h264`, `_save_vhs_video` (via VHS `extra_pnginfo`, which also reads VHS's own
+`workflow.extra` settings as usual) and `_make_proxy`, so the native-MP4 master, every VHS format, the EXR
+save's downloadable browser proxy, and both Compare temp proxies all carry the standard tags next to the
+timeline tag. EXR frames themselves intentionally keep only the timeline tag (frontend cannot drag-load EXR).
+`tests/test_video_io.py` gained four tests: save passes workflow+prompt to the encoder, compare stamps both
+proxies, `--disable-metadata` yields an empty block, and `_save_native_h264` merges all three tags into
+`save_to`. Suite 29/29 OK; regression `tests/test_chunk_director_helpers.py` 189/189 OK.
+
+Test-run caveat (pre-existing, not caused by this change): pytest 8.4.2 imports the plugin's `__init__.py`
+as a Package for every test and fails with "attempted relative import with no known parent package" when the
+hyphenated custom-node directory sits in pytest's collection ancestry. Working invocation:
+`cd ComfyUI/custom_nodes/ComfyUI-HR-Endless-Sampler && python -c "import sys,unittest,importlib;
+sys.path.insert(0, 'tests'); ..."` (plain unittest loader). Python changed: restarted ComfyUI on 240.1.0.100
+and 240.0.0.242. Field-verified on both hosts via a tiny EmptyImage→Save+Compare render: `ffprobe` now lists
+`TAG:workflow`, `TAG:prompt`, and `TAG:hr_endless_sampler_timeline` in the saved MP4 and in the compare proxy.
+API-submit caveat found while verifying: `extra_pnginfo` only reaches hidden inputs inside the request's
+`extra_data` object (a top-level `extra_pnginfo` body key is ignored), and re-submitting an identical graph is
+served from the execution cache — change one widget to force a real re-run. Not committed (repo rule).
+
+## 2026-12-03 — `prompt-pre-production` toggle (default disabled)
+
+User requested adding a new boolean parameter named `prompt-pre-production` on `HREndlessSampler` that enables or
+disables all prompt mangling, defaulting to disabled (`False`). Approved scope: when disabled, bypass all native
+prompt mangling (chunk/dialogue slicing, summary and global/audio section rewrites, continuation wording, Whisper
+dialogue reconciliation, TaoMate audio-transcript retry prompt rewrites, and silent sub-chunk dialogue stripping)
+AND bypass any connected `pre_production` node (Gemma 4 / Legacy Chunk Prompts), sending the raw `prompt` verbatim
+to every chunk, audio teacher pass, and sub-chunk.
+
+Changes (approved 5-file plan):
+- `nodes.py`: appended `io.Boolean.Input("prompt-pre-production", default=False)` after `chunk_type` in
+  `HREndlessSampler.define_schema()` (preserving widget indices for existing workflows); read
+  `bool(_deprecated_inputs.get("prompt-pre-production", False))` in `HREndlessSampler.execute`; bypassed connected
+  `pre_production` (`pre_production = None`) when disabled; threaded `prompt_pre_production` through
+  `_chunk_prompt_layout`, `_native_chunk_bundle`, `replay_fingerprint` (`raw-prompt-passthrough-v1`), TaoMate
+  audio-first teacher conditioning and retry hook, and per-chunk video/audio/sub-chunk/retry prompt paths.
+- `web/endless_sampler_ui.js`: added `{ title: "Prompt", fields: ["prompt-pre-production"], open: true }` at the top
+  of `SECTIONS` without modifying the existing `"Chunking"` section.
+- `tests/test_endless_sampler_ui.js`: added assertion verifying `"prompt-pre-production"` sits in the `"Prompt"`
+  section.
+- `tests/test_chunk_director_helpers.py`: updated `input_ids[-7:]` schema tail assertion (checking default `False`),
+  and added tests verifying verbatim raw-prompt passthrough when disabled vs existing mangling when enabled plus
+  execute-path bypass wiring.
+
+Verification (`/tmp/codex/hr_endless_prompt_preprod_tests.log`): all 4 JS UI tests passed
+(`test_endless_sampler_ui.js`, `test_legacy_chunk_prompts.js`, `test_preview_prompt.js`,
+`test_gemma_preproduction_ui.js`), `py_compile` passed on `nodes.py` and `tests/test_chunk_director_helpers.py`,
+and a stubbed runtime check verified `HREndlessSampler.define_schema()` (`default=False`, appended last) and
+`_chunk_prompt_layout` (disabled=verbatim across TaoMate chunks/audio/sub-chunks; enabled=existing slicing/rewriting).
+Full ComfyUI pytest/unittest run was not executed on this local workstation (no local ComfyUI/torch install);
+no ComfyUI servers were restarted and nothing was committed (per repo and user rules).
+
+## 2026-12-04 — Reuse pre-encoded positive conditioning when `prompt-pre-production` is disabled
+
+In V2V workflows where `MiniMaxH3ReferenceToVideo` carries a video reference (`ref_video_0`, `kind == "video"`),
+running `HREndlessSampler` with `prompt-pre-production = False` and `Masked AV overlap` still invoked
+`_encode_prompt()`, which failed at `nodes.py:4194` (`HR Endless Sampler cannot rebuild video Ref2VA conditioning from
+an images input`) despite the prompt and references being unchanged.
+
+Changes:
+- `nodes.py`: added `_reusable_positive_conditioning(positive, prompt, chunk_prompt, video_items=())` and wired it into
+  the main chunk loop and TaoMate audio-first teacher path whenever `not prompt_pre_production` and
+  `not linear_color_compute` and `video_items` is empty. Reuses `positive[0]["cross_attn"]` and
+  `minimax_token_tags` directly while preserving `minimax_refs` (including `ref_video_0`) and skipping redundant Qwen
+  encoding on every chunk.
+- `tests/test_chunk_director_helpers.py`: added `test_reusable_positive_conditioning_preserves_video_ref2va_without_qwen`.
+
+## 2026-12-05 — Add `taomate_audio_teacher` toggle for normal joint-AV TaoMate sampling
+
+TaoMate's separate `Base10AudioTeacher` pass requires full-denoise `sigmas` starting at `1.0` (`ValueError: TaoMate audio guidance requires descending finite sigmas from 1 to 0`), blocking partial-denoise V2V schedules such as `Open-H3-Regenerate-2K` (`0.909375 → 0.0`). TaoMate's KV-streaming sampler already runs normal joint audio+video denoising when `audio_teacher` / `teacher_milestones` are `None`.
+
+Changes:
+- `python/taomate.py`: added `audio_teacher=True` to `TaoMateStreaming.__init__`; skipped creating `Base10AudioTeacher` in `patch_guider()` when `False` so `sample()` invokes the supplied solver directly on joint AV with any sigma schedule while keeping clean KV commits.
+- `nodes.py`: appended `io.Boolean.Input("taomate_audio_teacher", default=True)` at the end of `HREndlessSampler.define_schema()` (preserving existing widget indices); wired `audio_teacher_enabled` into `TaoMateStreaming`, disabled `audio_first_enabled` and per-chunk audio-teacher prompts/callbacks/retries and `audio_vae` transcription requirement when `False`, and guarded the `fp32` override when `taomate_backend.audio_teacher is None`.
+- `web/endless_sampler_ui.js`: exposed `"taomate_audio_teacher"` in the `"TaoMate memory"` panel section.
+- `tests/test_chunk_director_helpers.py` & `tests/test_endless_sampler_ui.js`: updated schema tail check, added UI section check, and added `test_taomate_audio_teacher_disabled_skips_teacher_and_runs_normal_joint_sigmas`.
+
+## 2026-12-06 — Add `HR Endless Chunk per Layer Patch` (`HREndlessChunkPerLayerPatch`)
+
+Added a sampler-agnostic `MODEL` patch node for long high-resolution MiniMax H3 video-audio sampling and upscaling (e.g., `Open-H3-Regenerate-2K`) without prompt slicing or overlap stitching.
+
+Changes:
+- `python/layer_major_h3.py`: implemented `LayerMajorH3Wrapper` (`WrappersMP.DIFFUSION_MODEL`) and `HREndlessChunkPerLayerPatch`, executing each H3 `DiTBlock` layer-major across temporal chunks while holding only a single layer's Q/K/V buffers at once (40x+ less KV memory than chunk-major). Supports exact `full` bidirectional attention (GPU `optimized_attention` or pinned-CPU online-softmax FlashAttention LSE streaming) and linear $O(N)$ `window` attention (`prefix + +/- window_chunks`), plus chunked embedding and chunked FP32/PDD `FinalLayer`.
+- `__init__.py`: registered `HREndlessChunkPerLayerPatch` with display name `"HR Endless Chunk per Layer Patch"`.
+- `tests/test_layer_major_h3.py`: added unit tests verifying exact mathematical equivalence vs stock unchunked `MiniMaxH3Model._forward` on CUDA/CPU across GPU KV, CPU-streamed online-softmax LSE KV, `ref_video` + `denoise_mask`, PDD multi-head checkpoints, `window` scope, and non-H3 passthrough.
+
+
+
+

@@ -150,6 +150,11 @@ def _cache_payload(payload):
                 audio_prompt = payload.get("audio_teacher_prompt")
                 if isinstance(audio_prompt, str) and audio_prompt.strip():
                     chunk_ranges[chunk_index]["audio_teacher_prompt"] = audio_prompt.strip()
+                # Which of the two stage texts is still a plan, so a refreshed page keeps saying so
+                # instead of presenting a planned text as one the model was handed.
+                for planned_field in ("h3_prompt_planned", "audio_teacher_prompt_planned"):
+                    if isinstance(payload.get(planned_field), bool):
+                        chunk_ranges[chunk_index][planned_field] = payload[planned_field]
                 # The attempt sequence outlives the prompt-of-record, so a refresh
                 # mid-render keeps the first take next to every retry.
                 attempts = payload.get("audio_teacher_attempts")
@@ -164,6 +169,9 @@ def _cache_payload(payload):
                 heard = payload.get("audio_teacher_attempt_transcripts")
                 if isinstance(heard, list) and any(isinstance(item, str) and item.strip() for item in heard):
                     chunk_ranges[chunk_index]["audio_teacher_attempt_transcripts"] = [str(item or "").strip() for item in heard]
+                written = payload.get("subchunk_prompts")
+                if isinstance(written, dict) and written:
+                    chunk_ranges[chunk_index]["subchunk_prompts"] = {str(key): str(value) for key, value in written.items()}
                 silent_numbers = payload.get("subchunk_silent_numbers")
                 if isinstance(silent_numbers, list) and silent_numbers:
                     chunk_ranges[chunk_index]["subchunk_silent_numbers"] = [int(number) for number in silent_numbers]
@@ -603,21 +611,25 @@ class _PreviewExecution:
         for wrapper, execution_id in self.items:
             wrapper.set_phase(execution_id, phase, chunk=chunk, audio_step_ms=audio_step_ms)
 
-    def set_subchunk_prompts(self, chunk, numbers, prompt, transcripts=None):
+    def set_subchunk_prompts(self, chunk, numbers, prompt, transcripts=None, phase_prompts=None):
         """Publish what each sub-chunk of one chunk is prompted with, and what it heard.
 
         Every phase of a chunk shares one conditioning, so only a sub-chunk whose audio
         window holds no speech deviates: its prompt drops the dialogue so H3 is not told to
         speak where the take was silent. ``transcripts`` holds the words the take spoke
         inside each phase's own window, one entry per phase, empty where it said nothing.
+        ``phase_prompts`` carries what each sub-chunk is prompted with whenever it departs from
+        the chunk's own text, which is what the editor authors and what a silent window derives.
         The preview's Ctrl+Shift view shows both for the sub-chunk under the pointer.
         """
         listed = sorted(int(number) for number in numbers)
         heard = [str(item or "").strip() for item in (transcripts or ())]
-        if not listed and not heard:
+        if not listed and not heard and not phase_prompts:
             return
         for wrapper, execution_id in self.items:
             payload = {"node_id": wrapper.node_id, "execution": execution_id, "action": "chunk_metadata", "chunk": chunk}
+            if phase_prompts:
+                payload["subchunk_prompts"] = {str(int(number)): str(value) for number, value in phase_prompts.items()}
             if listed:
                 payload["subchunk_silent_numbers"] = listed
                 payload["subchunk_silent_prompt"] = str(prompt)
@@ -625,11 +637,25 @@ class _PreviewExecution:
                 payload["subchunk_transcripts"] = heard
             _send(payload)
 
-    def set_audio_prompt(self, chunk, prompt, subtitle, attempts=None, attempt_transcripts=None):
-        """Publish the prompt actually used by a teacher chunk before video exists.
+    def set_audio_attempt_transcripts(self, chunk, transcripts):
+        """Publish what each teacher-audio take of one chunk heard, as it is transcribed.
 
-        ``attempts`` is the whole prompt sequence this chunk's teacher audio was
-        sampled with, in order, so Ctrl-hover can show the first take next to
+        The prompt list and the first hearing travel with ``set_audio_prompt``, which only
+        runs when a retry happens; this is how a chunk that was accepted on its first take
+        publishes that take's own words, and how the retry's words arrive after it.
+        """
+        listed = [str(item or "").strip() for item in (transcripts or ())]
+        if not any(listed):
+            return
+        for wrapper, execution_id in self.items:
+            _send({"node_id": wrapper.node_id, "execution": execution_id, "action": "chunk_metadata", "chunk": chunk, "audio_teacher_attempt_transcripts": listed})
+
+    def set_audio_prompt(self, chunk, prompt, subtitle, attempts=None, attempt_transcripts=None):
+        """Publish the prompt a chunk's teacher audio was really sampled with.
+
+        Only the audio field is written: the video stage is a different text encoded by a different
+        pass, and it publishes its own. ``attempts`` is the whole prompt sequence this chunk's
+        teacher audio was sampled with, in order, so Ctrl-hover can show the first take next to
         every retry that rejected one. ``attempt_transcripts`` holds what each take
         heard, one entry per attempt, empty where the take said nothing or was never
         transcribed, so the tooltip can show it under that attempt's prompt.
@@ -637,11 +663,23 @@ class _PreviewExecution:
         listed = [str(item).strip() for item in (attempts or ()) if str(item).strip()]
         heard = [str(item or "").strip() for item in (attempt_transcripts or ())]
         for wrapper, execution_id in self.items:
-            payload = {"node_id": wrapper.node_id, "execution": execution_id, "action": "chunk_metadata", "chunk": chunk, "h3_prompt": prompt, "audio_teacher_prompt": prompt, "subtitle": subtitle}
+            payload = {"node_id": wrapper.node_id, "execution": execution_id, "action": "chunk_metadata", "chunk": chunk, "audio_teacher_prompt": prompt, "audio_teacher_prompt_planned": False, "subtitle": subtitle}
             if listed:
                 payload["audio_teacher_attempts"] = listed
             if any(heard):
                 payload["audio_teacher_attempt_transcripts"] = heard
+            _send(payload)
+
+    def set_video_prompt(self, chunk, prompt, subtitle=None):
+        """Publish the prompt a chunk's video stage was really encoded with.
+
+        The video text exists only once that chunk's own pass reaches it, so this is also what
+        tells the panel that a chunk it has not reached yet is still showing a plan.
+        """
+        for wrapper, execution_id in self.items:
+            payload = {"node_id": wrapper.node_id, "execution": execution_id, "action": "chunk_metadata", "chunk": chunk, "h3_prompt": prompt, "h3_prompt_planned": False}
+            if subtitle is not None:
+                payload["subtitle"] = subtitle
             _send(payload)
 
     def set_subchunk(self, index, start, end, temporal_offset, subchunk_number):
@@ -1535,17 +1573,27 @@ def build_teacher_audio_preview_snapshot(node_id, payload, *, fps):
             "start": start,
             "end": end,
             "subtitle": str(chunk.get("subtitle") or ""),
-            "h3_prompt": str(chunk.get("prompt") or ""),
-            "audio_teacher_prompt": str(chunk.get("prompt") or ""),
+            # Each stage's own text, and whether that stage has run: a restored page must show the
+            # same two texts the live panel showed, never one of them standing in for the other.
+            "h3_prompt": str(chunk.get("h3_prompt") or ""),
+            "h3_prompt_planned": bool(chunk.get("h3_prompt_planned")),
+            "audio_teacher_prompt": str(chunk.get("audio_teacher_prompt") or chunk.get("prompt") or ""),
+            "audio_teacher_prompt_planned": bool(chunk.get("audio_teacher_prompt_planned")),
         }
         # Every prompt this chunk's teacher audio was sampled with, so Ctrl-hover
         # still names the retries after a refresh or a restart.
         attempts = [str(item).strip() for item in (chunk.get("attempts") or ()) if str(item).strip()]
         if attempts:
             range_item["audio_teacher_attempts"] = attempts
-        heard = [str(item or "").strip() for item in (chunk.get("attempt_transcripts") or ())]
+        # A payload written before the rename holds the same hearings under the retry name.
+        heard = [str(item or "").strip() for item in (chunk.get("attempt_transcripts") or chunk.get("retry_transcripts") or ())]
         if any(heard):
             range_item["audio_teacher_attempt_transcripts"] = heard
+        # What each sub-chunk is prompted with where it departs from the chunk's own text, for the
+        # Ctrl+Shift view and for a refreshed page that rebuilds these ranges from the snapshot.
+        written = chunk.get("subchunk_prompts")
+        if isinstance(written, dict) and written:
+            range_item["subchunk_prompts"] = {str(key): str(value) for key, value in written.items()}
         # The sub-chunks prompted without the dialogue, for the Ctrl+Shift view.
         silent_numbers = [int(number) for number in (chunk.get("subchunk_silent_numbers") or ())]
         if silent_numbers:

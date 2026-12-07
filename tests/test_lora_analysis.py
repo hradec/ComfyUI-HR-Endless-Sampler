@@ -77,8 +77,27 @@ def build_synthetic(directory):
     return path
 
 
+def build_synthetic_upstream(directory):
+    """Write an adapter in the released TaoMate spelling: .lora_a/.lora_b, no alpha.
+
+    The shipped TaoMate-H3 adapter stores its pair without the `.weight` suffix, so the
+    analyzer has to read a role out of those keys or every group reports nothing stored.
+    Kept as its own file so the hand-computed shares of the rank-4 fixture stay exact.
+    """
+    tensors = {}
+    tensors["blocks.0.attn.qkv_proj.lora_a"] = torch.ones(4, 6)
+    tensors["blocks.0.attn.qkv_proj.lora_b"] = torch.ones(5, 4)
+    tensors["blocks.0.mlp.fc1.lora_a"] = torch.ones(4, 6)
+    tensors["blocks.0.mlp.fc1.lora_b"] = torch.ones(5, 4)
+    tensors["token_refiner.blocks.0.attn.out_proj.lora_a"] = torch.ones(4, 2)
+    tensors["token_refiner.blocks.0.attn.out_proj.lora_b"] = torch.ones(3, 4)
+    path = os.path.join(directory, "synthetic_upstream.safetensors")
+    save_file(tensors, path, metadata={})
+    return path
+
+
 def check_classification():
-    """Pin the group table against all three on-disk H3 key conventions."""
+    """Pin the group table against the on-disk H3 key conventions."""
     cases = {
         "diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight": "attention",
         "blocks.0.attn.qkv_proj.lora_A": "attention",
@@ -91,6 +110,11 @@ def check_classification():
         # Output-side modulation is not a per-block target, so it stays in "other".
         "diffusion_model.final_layer.adaln_proj.linear.lora_A.weight": "other",
         "diffusion_model.video_out.weight": "other",
+        # Upstream TaoMate spelling: the pair carries no `.weight` suffix. The path half
+        # groups here; the role half is pinned by check_upstream_naming.
+        "blocks.0.attn.qkv_proj.lora_a": "attention",
+        "blocks.0.mlp.fc2.lora_b": "feed_forward",
+        "token_refiner.blocks.0.mlp.fc1.lora_a": "token_refiner",
     }
     for key, expected in cases.items():
         actual = module.classify_module(key)
@@ -169,6 +193,41 @@ def check_synthetic(path):
     close(naive["attention"], 480.0, tolerance=1e-3)
     close(naive["feed_forward"], 1920.0, tolerance=1e-3)
     return header, deep
+
+
+def check_upstream_naming(path):
+    """An upstream-named adapter must group exactly like a ComfyUI-named one.
+
+    Before `.lora_a`/`.lora_b` were roles, no key matched a role, every module was
+    skipped, and the browser showed "not stored" on all five groups for the released
+    TaoMate-H3 adapter even though it stores 400 block tensors and 16 refiner tensors.
+    """
+    header = module.header_report(path, "synthetic_upstream.safetensors")
+    groups = {group["id"]: group for group in header["groups"]}
+
+    assert header["structure"]["modules"] == 3, header["structure"]
+    assert header["structure"]["ranks"] == [4]
+    assert header["structure"]["has_alpha"] is False
+    assert header["blocks"]["count"] == 1, header["blocks"]["count"]
+
+    assert groups["attention"]["modules"] == 1, groups["attention"]
+    assert groups["feed_forward"]["modules"] == 1, groups["feed_forward"]
+    assert groups["token_refiner"]["modules"] == 1, groups["token_refiner"]
+    # Groups this adapter has no keys for must stay empty rather than be invented.
+    assert groups["modulation"]["modules"] == 0, groups["modulation"]
+    assert groups["other"]["modules"] == 0, groups["other"]
+    assert groups["attention"]["params"] == 44, groups["attention"]["params"]
+    assert groups["feed_forward"]["params"] == 44, groups["feed_forward"]["params"]
+    assert groups["token_refiner"]["params"] == 20, groups["token_refiner"]["params"]
+    # Every stored parameter has to land in a named group.
+    close(sum(group["parameter_share"] for group in header["groups"]), 1.0, tolerance=1e-9)
+
+    # The applied tier reads roles from the same table, so it has to see them too.
+    deep = module.deep_report(path, "synthetic_upstream.safetensors")
+    measured = {group["id"]: group for group in deep["groups"]}
+    close(measured["attention"]["scale"], 1.0)
+    assert measured["attention"]["applied_share"] > 0.0
+    close(sum(group["applied_share"] for group in deep["groups"]), 1.0, tolerance=1e-6)
 
 
 def check_real_adapters():
@@ -282,12 +341,14 @@ def check_routes():
 
 
 def main():
-    """Check classification, the synthetic metric arithmetic, routes and real adapters."""
+    """Check classification, the synthetic metric arithmetic, upstream naming, routes and real adapters."""
     check_classification()
     directory = tempfile.mkdtemp(prefix="hr_endless_lora_")
     try:
         path = build_synthetic(directory)
         check_synthetic(path)
+        upstream_path = build_synthetic_upstream(directory)
+        check_upstream_naming(upstream_path)
         # The route resolves names through folder_paths; drive it through that path.
         original_list = module.folder_paths.get_filename_list
         original_full = module.folder_paths.get_full_path_or_raise

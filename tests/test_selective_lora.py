@@ -35,8 +35,45 @@ class Model:
         return list(values)
 
 
+def check_upstream_naming(node, model, keys):
+    """An upstream-named adapter must reach the same model weights as a ComfyUI-named one.
+
+    The released TaoMate-H3 file stores `blocks.N.<module>.lora_a|lora_b` and omits the
+    `diffusion_model.` prefix that ComfyUI's key map is built from, so before the rekey it
+    mapped to no patch and the node refused the render outright.
+    """
+    cases = {
+        "blocks.0.attn.qkv_proj.lora_a": "diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight",
+        "blocks.0.attn.qkv_proj.lora_b": "diffusion_model.blocks.0.attn.qkv_proj.lora_B.weight",
+        "blocks.0.mlp.fc1.lora_a.weight": "diffusion_model.blocks.0.mlp.fc1.lora_A.weight",
+        "token_refiner.blocks.1.mlp.fc2.lora_b": "diffusion_model.token_refiner.blocks.1.mlp.fc2.lora_B.weight",
+        # ComfyUI naming, other families, non-H3 adapters and non-pair keys keep their own names.
+        "diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight": "diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight",
+        "lora_unet_single_blocks_13_linear1.lora_down": "lora_unet_single_blocks_13_linear1.lora_down",
+        "text_encoders.clip.lora_a": "text_encoders.clip.lora_a",
+        "blocks.0.attn.qkv_proj.alpha": "blocks.0.attn.qkv_proj.alpha",
+    }
+    for key, expected in cases.items():
+        actual = module._comfyui_name(key)
+        assert actual == expected, "{0} renamed to {1}, expected {2}".format(key, actual, expected)
+
+    targets = ["blocks.0.attn.qkv_proj", "blocks.0.mlp.fc1", "token_refiner.blocks.0.attn.qkv_proj"]
+    weights = {}
+    for target in targets:
+        # Upstream files store no alpha; down is [rank, in] and up is [out, rank].
+        weights[target + ".lora_a"] = torch.ones(1, 2)
+        weights[target + ".lora_b"] = torch.ones(2, 1)
+    expected_patches = dict(("diffusion_model.{0}.weight".format(target), 1) for target in targets)
+    with patch.object(module.folder_paths, "get_full_path_or_raise", return_value="upstream.safetensors"), patch.object(module.comfy.utils, "load_torch_file", return_value=weights), patch.object(module.comfy.lora, "model_lora_keys_unet", return_value=keys):
+        upstream = node.load_lora(model, "upstream", 1, 1, 1)[0]
+        assert upstream.applied == expected_patches, upstream.applied
+        # Group strengths must still separate the renamed patches.
+        split = node.load_lora(model, "upstream", 0.5, 0, -0.25)[0]
+        assert split.applied == {"diffusion_model.blocks.0.attn.qkv_proj.weight": 0.5, "diffusion_model.token_refiner.blocks.0.attn.qkv_proj.weight": -0.25}, split.applied
+
+
 def main():
-    """Check full, partial, bypass and invalid adapter handling."""
+    """Check full, partial, bypass, invalid and upstream-named adapter handling."""
     targets = ["diffusion_model.blocks.0.attn.qkv_proj", "diffusion_model.blocks.0.mlp.fc1", "diffusion_model.token_refiner.blocks.0.attn.qkv_proj", "diffusion_model.token_refiner.blocks.0.mlp.fc1"]
     targets += ["diffusion_model.blocks.0.adaln_proj.linear", "diffusion_model.video_out"]
     weights = {}
@@ -63,6 +100,7 @@ def main():
                 pass
             else:
                 raise AssertionError("An incompatible adapter must fail clearly")
+    check_upstream_naming(node, model, keys)
     print("Selective LoRA checks passed (native parser, CPU).")
 
 

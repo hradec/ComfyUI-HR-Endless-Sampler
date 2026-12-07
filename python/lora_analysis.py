@@ -79,10 +79,12 @@ _BLOCK_RE = re.compile(r"(?:^|\.)blocks\.(\d+)\.")
 _REFINER_RE = re.compile(r"(?:^|\.)token_refiner\.")
 
 # Trailing markers that name the LoRA role rather than the module.
+# Upstream TaoMate checkpoints spell the pair `.lora_a`/`.lora_b`, without the
+# `.weight` suffix, so the lowercase forms are roles here too.
 _ROLE_SUFFIXES = (
     ("alpha", (".alpha",)),
-    ("A", (".lora_A.weight", ".lora_A", ".lora_down.weight", ".lora_down", ".lora.down.weight", ".lora.down")),
-    ("B", (".lora_B.weight", ".lora_B", ".lora_up.weight", ".lora_up", ".lora.up.weight", ".lora.up")),
+    ("A", (".lora_A.weight", ".lora_A", ".lora_a.weight", ".lora_a", ".lora_down.weight", ".lora_down", ".lora.down.weight", ".lora.down")),
+    ("B", (".lora_B.weight", ".lora_B", ".lora_b.weight", ".lora_b", ".lora_up.weight", ".lora_up", ".lora.up.weight", ".lora.up")),
     ("mid", (".lora_mid.weight", ".lora_mid")),
 )
 _STRIP_SUFFIXES = tuple(sorted(

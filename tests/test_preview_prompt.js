@@ -31,7 +31,8 @@ function checkPreviewPrompts(sources) {
             }
             return calls;
         };
-        const extra = finished ? "" : ", audioTeacherAttempts, audioTeacherAttemptTranscripts, promptSections, subchunkAt, subchunkPrompt, mergeFrameGroup";
+        const extra = finished ? "" : ", audioTeacherAttempts, audioTeacherAttemptTranscripts, promptSections, subchunkAt, subchunkPrompt, frameLabelText, mergeFrameGroup, h3TokensForFrames";
+        const h3 = frames => api.h3TokensForFrames(frames);
         const api = new Function("window", "document", source.slice(0, end) + `\nreturn { chunkPromptDescription${extra}, tooltip: ${tooltipName}() };`)(window, document);
         const description = '[Shot 1] She says <d>[English] Hello <Subject 1>!</d>\n[Shot 2] She leaves.';
         const fullPrompt = `summary: Continue.\ndetailed_description: ${description}\noverall_soundscape: Wind.`;
@@ -45,7 +46,7 @@ function checkPreviewPrompts(sources) {
         const plainText = finished ? description : `detailed_description: ${description}\n`;
         let normalColors;
         for (const showFullPrompt of [false, true]) {
-            api.tooltip.show({ clientX: 0, clientY: 0 }, { help: "", chunk, timing: [], description, fullPrompt, showFullPrompt, shotRanges, colors: ["#f4b942", "#45b7d1"] });
+            api.tooltip.show({ clientX: 0, clientY: 0 }, { help: "", chunk, frames: 124, timing: [], description, fullPrompt, showFullPrompt, shotRanges, colors: ["#f4b942", "#45b7d1"] });
             const tooltip = document.body.children[0];
             const spans = collectPromptSpans(tooltip, finished);
             assert(spans.map(span => span.textContent).join("") === (showFullPrompt ? fullPrompt : plainText), name + ": preserve literal prompt text");
@@ -68,6 +69,16 @@ function checkPreviewPrompts(sources) {
                 assert(JSON.stringify(colors) === JSON.stringify(normalColors), name + ": Shift must preserve shot colors");
             }
             if (!finished) checkPromptBlocks(assert, api, tooltip, chunk, description, fullPrompt, showFullPrompt);
+        if (!finished) {
+            // The title states the chunk's size: its frames, and the H3 latents that carry
+            // them — from the plan when it published them, from the phase's own arithmetic
+            // otherwise.
+            assert(JSON.stringify([h3(1), h3(5), h3(17), h3(18), h3(21), h3(124), h3(0)]) === JSON.stringify([1, 2, 5, 6, 7, 37, 0]), name + ": the latent counts of the H3 temporal phase (1,4,4,4,4 frames per token)");
+            const sizeTitle = tooltip => leavesOf([tooltip]).map(leaf => leaf.textContent).find(text => /^Chunk 1 /.test(text));
+            assert(sizeTitle(tooltip) === `Chunk 1 [ 124 frames | 37 latents ]`, name + ": the title states the chunk's frames and latents");
+            api.tooltip.show({ clientX: 0, clientY: 0 }, { help: "", chunk: { ...chunk, taomate_video_tokens: 21 }, frames: 80, timing: [], description, fullPrompt, showFullPrompt, shotRanges, colors: ["#f4b942", "#45b7d1"] });
+            assert(sizeTitle(document.body.children[0]) === "Chunk 1 [ 80 frames | 21 latents ]", name + ": a published latent count is used as it stands");
+        }
         if (!finished) {
             // The retention analysis rides with the views that show more than the plain one:
             // Shift shows everything, the plain view keeps to the prompt and the transcript.
@@ -130,8 +141,9 @@ function contentBlocks(tooltip) {
 
 
 function cardOf(tooltip, line) {
-    // The chunk card that owns a header line, found by the line it starts with.
-    return promptBlocks(tooltip).find(box => leavesOf([box]).some(leaf => leaf.textContent === line));
+    // The chunk card that owns a header line. The title also states the chunk's size, so the
+    // line is matched by what it starts with.
+    return promptBlocks(tooltip).find(box => leavesOf([box]).some(leaf => leaf.textContent === line || leaf.textContent.startsWith(`${line} `)));
 }
 
 
@@ -164,9 +176,10 @@ function checkPromptBlocks(assert, api, tooltip, chunk, description, fullPrompt,
     assert(!inside.includes("help"), "prompt blocks: the help line stays outside the card");
     assert(inside.includes("Timing: waiting for this chunk to finish."), "prompt blocks: the timing lines are inside the card");
     if (showFullPrompt) {
-        // Two prompts keep their names, one carries only its own section headers.
+        // Every stage's text carries the name of the stage it belongs to, so a reader never has to
+        // guess whether the words came from the audio pass or the video pass.
         const labelled = inside.includes("Chunk prompt:") || inside.includes("Audio prompt:") || inside.includes("Video prompt:");
-        assert(!labelled, "prompt blocks: a single prompt in the Shift view needs no label line");
+        assert(labelled, "prompt blocks: the Shift view names the stage its text belongs to");
     }
 
     const sections = contentBlocks(tooltip);
@@ -215,8 +228,8 @@ function checkAttemptView(assert, api, document, dispatchWindowEvent, chunk, des
     // Ctrl names every teacher-audio attempt: each prompt cut to its detailed_description, and
     // below it what that take heard. The take a later attempt follows caused that retry, so its
     // hearing is red; an accepted take's own hearing keeps the attempt's tint.
-    const firstPrompt = `summary: Timed audio.\ndetailed_description: ${description}\noverall_soundscape: Wind.`;
-    const retryPrompt = `summary: Timed audio.\ndetailed_description: [Shot 1] She speaks much faster.\noverall_soundscape: Wind.`;
+    const firstPrompt = `summary: Timed audio.\ndetailed_description: ${description}\noverall_soundscape: Wind.\nnon_diegetic_music: N/A`;
+    const retryPrompt = `summary: Timed audio.\ndetailed_description: [Shot 1] She speaks much faster.\noverall_soundscape: Wind.\nnon_diegetic_music: N/A`;
     const range = {
         ...chunk,
         h3_prompt: retryPrompt,
@@ -230,6 +243,11 @@ function checkAttemptView(assert, api, document, dispatchWindowEvent, chunk, des
     assert(JSON.stringify(api.audioTeacherAttemptTranscripts(range)) === JSON.stringify(["[Shot 1] She speak quickly.", "she speaks much faster"]), "ctrl view: each attempt's hearing is read in its own order");
     assert(JSON.stringify(api.audioTeacherAttemptTranscripts({ ...chunk, audio_teacher_attempt_transcripts: [] })) === JSON.stringify([]), "ctrl view: a chunk without hearings has none");
     assert(api.chunkPromptDescription({ h3_prompt: "no section here" }, false) === "", "ctrl view: the section is required, never Gemma's fallback");
+    // A source prompt can carry the style field before the shot field, and every attempt is read
+    // for its own words: the style block must never be what an attempt block shows.
+    const styledPrompt = `summary: Continue.\nintegrated_multimodal_description: Caravaggio chiaroscuro.\ndetailed_description: ${description}\noverall_soundscape: Wind.`;
+    assert(api.chunkPromptDescription({ h3_prompt: styledPrompt }, false) === description, "ctrl view: the shot description wins over a style field that comes first");
+    assert(api.chunkPromptDescription({ h3_prompt: "integrated_multimodal_description: Plain chunk.\noverall_soundscape: Wind." }, false) === "Plain chunk.", "ctrl view: the style field is still read when it is the only description");
     api.tooltip.show({ clientX: 0, clientY: 0 }, {
         help: "", chunk, timing: [], fullPrompt: retryPrompt, teacherAudioPrompt: retryPrompt,
         attempts: range.audio_teacher_attempts, attemptTranscripts: range.audio_teacher_attempt_transcripts,
@@ -237,9 +255,11 @@ function checkAttemptView(assert, api, document, dispatchWindowEvent, chunk, des
     });
     const tooltip = document.body.children[0];
     const blocks = contentBlocks(tooltip);
-    // The attempt blocks carry the tint itself; the hearing block is its darker shade.
+    // The attempt blocks carry the tint itself, the hearing blocks their darker shade; the sound
+    // sections are framed like every other prompt section, so their own border tells them apart.
     const attemptBlocks = blocks.filter(box => !String(box.style.cssText).includes("color-mix"));
-    const hearingBlocks = blocks.filter(box => String(box.style.cssText).includes("color-mix"));
+    const hearingBlocks = blocks.filter(box => String(box.style.cssText).includes("color-mix") && String(box.style.cssText).includes("border-left:3px"));
+    const soundBlocks = blocks.filter(box => String(box.style.cssText).includes("border-left:2px"));
     assert(attemptBlocks.length === 2, "ctrl view: one prompt block per attempt");
     assert(
         attemptBlocks.map(block => block.children.map(span => span.textContent).join("")).join("|") === `${description}|[Shot 1] She speaks much faster.`,
@@ -266,6 +286,13 @@ function checkAttemptView(assert, api, document, dispatchWindowEvent, chunk, des
         hearingBlocks[0].style.cssText.includes("border-left:3px solid #e05252") && hearingBlocks[0].style.cssText.includes("color-mix(in srgb, #e05252 26%, black)"),
         "ctrl view: the hearing that caused the retry is red"
     );
+    // The audio render needs the source's sound sections, and the takes share them: they are shown
+    // once below the takes, with the source's own text, never repeated inside each attempt.
+    assert(soundBlocks.length === 2, "ctrl view: the ground and the music are framed once");
+    const soundText = soundBlocks.map(block => block.children.map(span => span.textContent).join("")).join("|");
+    assert(soundText.includes("overall_soundscape: Wind.") && soundText.includes("non_diegetic_music: N/A"), "ctrl view: the sound sections keep the prompt's own text");
+    assert(leavesOf([tooltip]).filter(leaf => leaf.textContent === "Audio prompt sound sections:").length === 1, "ctrl view: the sound sections are named once, not per attempt");
+    assert(!attemptBlocks.some(block => block.children.map(span => span.textContent).join("").includes("overall_soundscape")), "ctrl view: an attempt block stays its own description");
     const retryAccent = boxAccent(attemptBlocks[1], 3);
     assert(
         hearingBlocks[1].style.cssText.includes(`background:color-mix(in srgb, ${retryAccent} 32%, black)`) &&
@@ -316,10 +343,28 @@ function checkSubchunkView(assert, api, document, chunk, shotRanges, source) {
     assert(JSON.stringify(api.subchunkAt(phased, 1)) === JSON.stringify({ number: 4, count: 4 }), "sub-chunk view: the very end is still the last sub-chunk");
     assert(JSON.stringify(api.subchunkAt({ taomate_phase_count: 3 }, 0.5)) === JSON.stringify({ number: 2, count: 3 }), "sub-chunk view: phases without frame counts are split evenly");
     assert(JSON.stringify(api.subchunkAt({}, 0.5)) === JSON.stringify({ number: 1, count: 1 }), "sub-chunk view: a chunk without phases has one sub-chunk");
+    // The yellow label over the picture names the sub-chunk the frame falls in beside the chunk.
+    const labelChunks = [{ chunk: 2, start: 100, end: 199, taomate_phase_work: [40, 30, 20, 10] }];
+    const labelShots = [{ shot: 3, start: 0, end: 199 }];
+    assert(api.frameLabelText(100, labelChunks, labelShots) === "S3/C2.1/100", "frame label: the chunk's first sub-chunk");
+    assert(api.frameLabelText(139, labelChunks, labelShots) === "S3/C2.1/139", "frame label: a sub-chunk keeps its own frames");
+    assert(api.frameLabelText(140, labelChunks, labelShots) === "S3/C2.2/140", "frame label: the next frame belongs to the next sub-chunk");
+    assert(api.frameLabelText(199, labelChunks, labelShots) === "S3/C2.4/199", "frame label: the last frame is the last sub-chunk");
+    assert(api.frameLabelText(150, [{ chunk: 2, start: 100, end: 199 }], labelShots) === "S3/C2/150", "frame label: one sub-chunk keeps the short label");
+    assert(api.frameLabelText(150, labelChunks, []) === "S1/C2.2/150", "frame label: a frame without a shot bracket still names its chunk");
+    assert(api.frameLabelText(50, labelChunks, labelShots) === "50", "frame label: a frame outside every chunk is its own number");
+    assert(api.frameLabelText(null, labelChunks, labelShots) === "", "frame label: no frame is no label");
     const silentRange = { h3_prompt: "chunk text", subchunk_silent_numbers: [3], subchunk_silent_prompt: "no dialogue here" };
     assert(JSON.stringify(api.subchunkPrompt(silentRange, 3)) === JSON.stringify({ prompt: "no dialogue here", silent: true }), "sub-chunk view: a silent sub-chunk drops the dialogue");
     assert(JSON.stringify(api.subchunkPrompt(silentRange, 2)) === JSON.stringify({ prompt: "chunk text", silent: false }), "sub-chunk view: every other sub-chunk keeps the chunk prompt");
     assert(JSON.stringify(api.subchunkPrompt({ h3_prompt: "chunk text" }, 1)) === JSON.stringify({ prompt: "chunk text", silent: false }), "sub-chunk view: a chunk with no silent sub-chunk is one prompt");
+    // What the render publishes for the phase it departs from the chunk's text with: the editor's
+    // own wording where the owner wrote one, and nothing at all where the chunk's text was used.
+    const writtenRange = { h3_prompt: "chunk text", subchunk_prompts: { "2": "  the owner's own words  " } };
+    assert(JSON.stringify(api.subchunkPrompt(writtenRange, 2)) === JSON.stringify({ prompt: "the owner's own words", silent: false }), "sub-chunk view: an authored sub-chunk shows its own text");
+    assert(JSON.stringify(api.subchunkPrompt(writtenRange, 1)) === JSON.stringify({ prompt: "chunk text", silent: false }), "sub-chunk view: a phase with no published text keeps the chunk prompt");
+    const writtenSilent = { h3_prompt: "chunk text", subchunk_prompts: { "3": "no dialogue here" }, subchunk_silent_numbers: [3], subchunk_silent_prompt: "no dialogue here" };
+    assert(JSON.stringify(api.subchunkPrompt(writtenSilent, 3)) === JSON.stringify({ prompt: "no dialogue here", silent: true }), "sub-chunk view: a published silent phase still reads as silent");
 
     // The plain view of the third sub-chunk: its own detailed_description, its name and what
     // its window of the take heard.
@@ -392,11 +437,34 @@ function checkSubchunkView(assert, api, document, chunk, shotRanges, source) {
     assert(leavesOf([document.body.children[0]]).some(leaf => leaf.textContent === "Teacher-audio prompt:"), "sub-chunk view: the Ctrl attempts view still shows the takes");
     // The wiring: no chord is left, the sub-chunk owns the prompt text, and Ctrl+Shift clears it.
     assert(!source.includes("showSubchunk"), "sub-chunk view: the Ctrl+Shift chord is gone");
+    // A wheel over the panel belongs to the graph, as it does over the canvas: ComfyUI's own
+    // widget layer forwards it the same way.
+    assert(source.includes('canvas.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, clientX: event.clientX, clientY: event.clientY'), "sub-chunk view: the wheel is re-issued at the canvas");
+    assert(source.includes("app.canvas?.processMouseWheel?.(event);"), "sub-chunk view: the zoom call is the fallback when the canvas element is unreachable");
+    assert(source.includes('root.addEventListener("wheel", forwardWheelToGraph, { passive: false });'), "sub-chunk view: the forwarding listens on the panel");
+    assert(source.includes('root.removeEventListener("wheel", forwardWheelToGraph);'), "sub-chunk view: removing the panel detaches the forwarding");
+    assert(source.includes("if (event.defaultPrevented) return;"), "sub-chunk view: a wheel the tooltip already took is not forwarded");
     assert(source.includes("const showNothing = Boolean((event.ctrlKey || ctrlPromptVisible) && (event.shiftKey || shiftPromptVisible));"), "sub-chunk view: Ctrl+Shift clears the prompt text");
-    assert(source.includes("const fullPrompt = String(subchunkBody?.prompt || range.h3_prompt || \"\").trim();"), "sub-chunk view: the shown prompt is the pointed sub-chunk's");
+    assert(source.includes("const fullPrompt = String(subchunkBody?.prompt || plannedVideoText || \"\").trim();"), "sub-chunk view: the shown prompt is the pointed sub-chunk's, and a plan is never shown as one");
     assert(source.includes("chunkPromptDescription({ h3_prompt: fullPrompt, gemma_detailed_description: range.gemma_detailed_description })"), "sub-chunk view: its description keeps the Gemma fallback");
     assert(source.includes("data.subchunk_transcripts"), "sub-chunk view: a live transcript reaches the range");
-    assert(source.includes("subchunkBody?.silent, subchunkHeard, timing"), "sub-chunk view: a transcript landing refreshes an open tooltip");
+    assert(source.includes("subchunkBody?.silent, subchunkHeard, frames, range.taomate_video_tokens, timing"), "sub-chunk view: a transcript or a size landing refreshes an open tooltip");
+    // The tooltip's own scope names the range `range`, and the tooltip is only shown at the end
+    // of its builder: a wrong name there threw on every hover and no tooltip appeared at all.
+    assert(!source.includes(", frames, chunk.taomate_video_tokens,"), "sub-chunk view: the signature reads the range, never a name its own scope does not have");
+    // Two tooltip bugs came from the signature naming something setChunkTooltip never declared
+    // (`chunk.…` for `range.…`, then `frames` before the local existed), and a throw there leaves
+    // the tooltip invisible because show() displays it last. Every bare name the signature uses
+    // must therefore be declared in that same function.
+    const tooltipBody = source.slice(source.indexOf("function setChunkTooltip("), source.indexOf("function renderShotBrackets()"));
+    const signatureNames = tooltipBody.match(/const signature = JSON\.stringify\(\[([^\]]*)\]\)/)[1].split(",").map(name => name.trim().split("?.")[0]);
+    for (const name of signatureNames) {
+        if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) continue;
+        assert(
+            tooltipBody.includes(`const ${name} =`) || ["shotRanges"].includes(name),
+            `sub-chunk view: the signature's ${name} must be declared in setChunkTooltip`
+        );
+    }
 }
 
 
@@ -507,11 +575,49 @@ function checkTooltipScroll(assert, api, document, dispatchWindowEvent, source, 
 }
 
 
+function checkUnrenderedStagesShowNoPrompt(sources) {
+    // During the teacher-audio pass nothing has been rendered for a chunk or its sub-chunks, so the
+    // panel shows no prompt there: the audio stage's text lives behind Ctrl, and the plan behind it
+    // is not a prompt the model was given.
+    const assert = (condition, message) => { if (!condition) throw new Error(message); };
+    const source = sources["unlimited_preview.js"];
+    const end = source.indexOf("function canvasContext(");
+    const tooltipName = "createColoredChunkTooltip";
+    const element = () => ({
+        style: {}, children: [], textContent: "", scrollTop: 0, scrollHeight: 0, clientHeight: 0, listeners: {},
+        appendChild(child) { this.children.push(child); },
+        replaceChildren() { this.children = []; },
+        getBoundingClientRect() { return { width: 100, height: 100 }; },
+        remove() { this.removed = true; },
+        addEventListener(type, handler) { (this.listeners[type] = this.listeners[type] || []).push(handler); },
+        dispatchEvent(type, event = {}) { for (const handler of this.listeners[type] || []) handler(event); },
+    });
+    const document = { body: element(), createElement: element };
+    const window = { comfyAPI: { app: {}, api: {} }, innerWidth: 1000, innerHeight: 1000, addEventListener() {}, removeEventListener() {} };
+    const exported = ", subchunkPrompt, audioTeacherAttempts";
+    const api = new Function("window", "document", source.slice(0, end) + `\nreturn { tooltip: ${tooltipName}()${exported} };`)(window, document);
+    const text = "summary: Continue.\ndetailed_description: [Shot 1] She waits.\noverall_soundscape: Wind.";
+    const planned = { chunk: 1, start: 0, end: 19, h3_prompt: text, h3_prompt_planned: true, audio_teacher_prompt: text, audio_teacher_prompt_planned: true, taomate_phase_count: 2 };
+    assert(api.subchunkPrompt(planned, 1).prompt === "", "unrendered stage: a planned chunk text is not a sub-chunk's prompt");
+    assert(api.subchunkPrompt(planned, 2).prompt === "", "unrendered stage: neither is the second sub-chunk's");
+    assert(api.subchunkPrompt({ ...planned, h3_prompt_planned: false }, 1).prompt === text, "rendered stage: an encoded chunk text still stands in for its sub-chunks");
+    assert(api.audioTeacherAttempts(planned).length === 0, "unrendered stage: a planned audio text is not what the stage heard");
+    assert(api.audioTeacherAttempts({ ...planned, audio_teacher_prompt_planned: false }).length === 1, "executed stage: the audio text a take was sampled with is shown behind Ctrl");
+    api.tooltip.show({ clientX: 0, clientY: 0 }, { help: "", chunk: planned, frames: 124, timing: [], description: "", fullPrompt: "", teacherAudioPrompt: text, videoPlanned: true, audioPlanned: false, showFullPrompt: false, shotRanges: [], colors: ["#f4b942"], waitingText: "Waiting for this chunk's prompt." });
+    const tooltip = document.body.children[0];
+    const shown = contentBlocks(tooltip).map(box => leavesOf([box]).map(leaf => leaf.textContent).join("")).join("|");
+    assert(!/detailed_description|overall_soundscape|summary:/.test(shown), "unrendered stage: the plain view frames no prompt text at all");
+    assert(leavesOf([tooltip]).some(leaf => leaf.textContent === "Waiting for this chunk's prompt."), "unrendered stage: it says it is waiting instead of showing the plan");
+    api.tooltip.remove();
+}
+
+
 if (typeof require !== "undefined" && require.main === module) {
     const fs = require("node:fs");
     const path = require("node:path");
     const sources = {};
     for (const name of ["unlimited_preview.js", "finished_video_player.js"]) sources[name] = fs.readFileSync(path.join(__dirname, "../web", name), "utf8");
     checkPreviewPrompts(sources);
+    checkUnrenderedStagesShowNoPrompt(sources);
     console.log("Preview prompt checks passed.");
 }

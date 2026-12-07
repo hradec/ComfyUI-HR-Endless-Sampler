@@ -262,7 +262,10 @@ class TeacherAudioCacheTest(unittest.TestCase):
         self.assertEqual(reset["cached_chunk_count"], 2)
         self.assertEqual(reset["reused_chunk_numbers"], [1, 2])
         self.assertEqual([action["chunk"] for action in snapshot["chunks"] if action["action"] == "chunk_audio_first"], [0, 1])
-        self.assertEqual(reset["chunk_ranges"][2]["h3_prompt"], "planned third")
+        # A payload that never recorded a video text does not invent one: the audio text it did
+        # record stays in the audio field, and the video field waits for the pass that writes it.
+        self.assertEqual(reset["chunk_ranges"][2]["h3_prompt"], "")
+        self.assertEqual(reset["chunk_ranges"][2]["audio_teacher_prompt"], "planned third")
 
     def test_a_refresh_keeps_every_teacher_audio_attempt(self):
         """Ctrl-hover still names the first take and its retries after a reload."""
@@ -352,9 +355,10 @@ class TeacherAudioCacheWiringTest(unittest.TestCase):
         call = self.source[start:self.source.index("\n", start)]
         self.assertIn("teacher_audio_key_prompts", call)
         self.assertIn("teacher_audio_chunk_ticks", call)
-        # The owner's own table wins; the planned prose is only the fallback.
-        self.assertIn("teacher_audio_key_prompts = [str(text) for text in manual_prompts.prompts()[:replay_sample_end]]", self.source)
-        self.assertIn("teacher_audio_key_prompts = [item[0] for item in planned_prompts[:replay_sample_end]]", self.source)
+        # The text each chunk's audio stage is really handed, from whichever producer supplied it:
+        # editing a chunk's audio prompt has to rename the pass it belongs to.
+        self.assertIn("teacher_audio_key_prompts = [str(text) for text in prompt_bundle.audio_texts()[:replay_sample_end]]", self.source)
+        self.assertIn("prompt_bundle = manual_prompts.bundle() if manual_prompts is not None else layout[\"bundle\"]", self.source)
         self.assertIn('teacher_audio_chunk_ticks = [int(chunk["audio_end"]) - int(chunk["audio_start"]) for chunk in active_plan[:replay_sample_end]]', self.source)
         for ignored in ("noise_seed", "sigmas", "kv_cache_compression", "model_patcher", "toggles", "replay_fingerprint", "video_continuation"):
             self.assertNotIn(ignored, call)

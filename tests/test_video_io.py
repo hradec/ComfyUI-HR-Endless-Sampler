@@ -479,6 +479,85 @@ class FinishedVideoIOTest(unittest.TestCase):
                 torch.zeros((1, 4, 6, 3)), torch.zeros((1, 5, 6, 3)),
             )
 
+    def test_save_execute_embeds_core_workflow_and_prompt_container_tags(self):
+        # Core SaveVideo embeds extra_pnginfo.workflow plus the executed prompt
+        # graph as container tags; that is what lets drag-drop restore the
+        # workflow, so the Save node must pass both to the encoder.
+        images = torch.zeros((2, 4, 6, 3), dtype=torch.float32)
+        timeline = video_io.normalize_timeline(None, fps=24, total_frames=2)
+        output_path = Path("/tmp/workflow_tagged_00001_.mp4")
+        sidecar_path = Path(str(output_path) + video_io.SIDECAR_SUFFIX)
+        hidden = types.SimpleNamespace(
+            prompt={"10": {"class_type": "HREndlessSamplerSaveVideo"}},
+            extra_pnginfo={"workflow": {"nodes": [], "links": None}},
+        )
+        with patch.object(video_io, "_save_native_h264", return_value=output_path) as native, \
+                patch.object(video_io, "_write_sidecar", return_value=sidecar_path), \
+                patch.object(video_io, "_view_url", return_value="/view?filename=workflow_tagged_00001_.mp4&type=output"), \
+                patch.object(video_io, "_node_unique_id", return_value="144"), \
+                patch.object(video_io, "_publish_player_state"), \
+                patch.object(video_io.HREndlessSamplerSaveVideo, "hidden", hidden, create=True):
+            video_io.HREndlessSamplerSaveVideo.execute(
+                images=images,
+                timeline=timeline,
+                fps=24,
+                filename_prefix="workflow_tagged",
+                format="video/h264-mp4",
+            )
+
+        embedded = native.call_args.kwargs["extra_metadata"]
+        self.assertEqual(embedded["workflow"], hidden.extra_pnginfo["workflow"])
+        self.assertEqual(embedded["prompt"], hidden.prompt)
+
+    def test_compare_execute_embeds_workflow_and_prompt_in_both_proxies(self):
+        images = torch.zeros((2, 4, 6, 3), dtype=torch.float32)
+        hidden = types.SimpleNamespace(
+            prompt={"9": {"class_type": "HREndlessSamplerVideoCompare"}},
+            extra_pnginfo={"workflow": {"nodes": []}},
+        )
+        with patch.object(video_io, "_save_native_h264", side_effect=[Path("/tmp/left.mp4"), Path("/tmp/right.mp4")]) as encode, \
+                patch.object(video_io, "_view_url", side_effect=["/view?filename=left.mp4&type=temp", "/view?filename=right.mp4&type=temp"]), \
+                patch.object(video_io, "_node_unique_id", return_value="145"), \
+                patch.object(video_io, "_publish_player_state"), \
+                patch.object(video_io.HREndlessSamplerVideoCompare, "hidden", hidden, create=True):
+            video_io.HREndlessSamplerVideoCompare.execute(images, images, fps=30)
+
+        self.assertEqual(len(encode.call_args_list), 2)
+        for call in encode.call_args_list:
+            embedded = call.kwargs["extra_metadata"]
+            self.assertEqual(embedded["workflow"], hidden.extra_pnginfo["workflow"])
+            self.assertEqual(embedded["prompt"], hidden.prompt)
+
+    def test_metadata_is_dropped_when_comfy_runs_with_disable_metadata(self):
+        hidden = types.SimpleNamespace(prompt={"1": {}}, extra_pnginfo={"workflow": {}})
+        with patch.object(video_io, "args", types.SimpleNamespace(disable_metadata=True)), \
+                patch.object(video_io.HREndlessSamplerSaveVideo, "hidden", hidden, create=True):
+            self.assertEqual(video_io._workflow_container_metadata(video_io.HREndlessSamplerSaveVideo), {})
+
+    def test_native_h264_writes_timeline_workflow_and_prompt_as_container_tags(self):
+        class FakeVideo:
+            def save_to(self, path, **kwargs):
+                self.kwargs = kwargs
+
+        fake = FakeVideo()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(video_io, "InputImpl", types.SimpleNamespace(VideoFromComponents=lambda *_args, **_kwargs: fake)), \
+                patch.object(video_io.folder_paths, "get_save_image_path", return_value=(directory, "render", 1, "", "render")):
+            video_io._save_native_h264(
+                torch.zeros((1, 2, 2, 3)),
+                "render",
+                24.0,
+                "auto",
+                19,
+                {"schema_version": 1},
+                extra_metadata={"workflow": {"nodes": []}, "prompt": {"1": {"class_type": "EmptyImage"}}},
+            )
+
+        metadata = fake.kwargs["metadata"]
+        self.assertEqual(metadata["hr_endless_sampler_timeline"], {"schema_version": 1})
+        self.assertEqual(metadata["workflow"], {"nodes": []})
+        self.assertEqual(metadata["prompt"], {"1": {"class_type": "EmptyImage"}})
+
     def test_exr_prefers_final_sampler_images_over_a_connected_raw_latent(self):
         images = torch.full((2, 4, 6, 3), 1.25, dtype=torch.float32)
         output_path = Path("/tmp/final_grade_00001_000000.exr")

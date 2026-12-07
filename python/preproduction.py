@@ -8,9 +8,12 @@ never in the JSON request sent to a disposable inference worker.
 The direct request names its ``prompt_stage`` as ``audio`` or ``video``.
 """
 
+import json
+
 from comfy_api.latest import io
 
 from ..gemma4 import Gemma4ContinuityDirector
+from .chunk_prompts import ChunkPromptBundle
 
 
 HRPreProduction = io.Custom("HR_PRE_PRODUCTION")
@@ -57,46 +60,78 @@ class HREndlessGemmaPreProduction(io.ComfyNode):
 
 
 class LegacyChunkPrompts:
-    """Editable, numbered full H3 prompts with strict delimiter validation."""
+    """A render's prompts as the owner edits them, and the chunk bundle they describe.
 
-    def __init__(self, text):
-        """Keep text serializable; validate when rendering rather than creating the node."""
+    The node owns no second structure: its text is parsed into the same
+    :class:`~chunk_prompts.ChunkPromptBundle` the internal cutter builds, so a render that is
+    handed these prompts cannot tell the difference between the two producers, and the panel
+    that shows what a stage executed reads the same shape.
+    """
+
+    def __init__(self, text, provider=None, node_id=None):
+        """Keep text serializable; validate when rendering rather than creating the node.
+
+        ``provider`` is whatever is wired into this node's own pre_production input. When it is set
+        and the text is still empty, the sampler runs that provider exactly as if it were attached to
+        the sampler itself, and writes the prompts it used back into this node's editor. ``node_id``
+        is this node's own id, which is where those prompts are addressed.
+        """
         self.text = text
+        self.provider = provider
+        self.node_id = node_id
+        self._bundle = None
+        self._bundle_text = None
 
     def fingerprint(self):
-        """Allow prompt edits while retaining explicitly selected replay chunks."""
-        return {"provider": "legacy-chunk-prompts"}
+        """Name the prompts a render of this node means, so an edit cannot reuse another one's result."""
+        import hashlib
+        # The prompts belong in the fingerprint: the owner edits them to change what the render says,
+        # so a cached chunk generated with other prompts cannot stand in for this one. A digest keeps
+        # the manifest small.
+        digest = hashlib.sha256(str(self.text or "").encode("utf-8")).hexdigest()[:16]
+        return {"provider": "legacy-chunk-prompts", "chained": type(self.provider).__name__ if self.provider is not None else None, "prompt_digest": digest}
 
     def create_session(self, **kwargs):
         """Implement the common provider contract without starting a model."""
         return self
 
+    def bundle(self):
+        """Return this editor's prompts as a chunk bundle, re-reading the text whenever it changed."""
+        if self._bundle is None or self._bundle_text != self.text:
+            self._bundle = ChunkPromptBundle.parsed(self.text)
+            self._bundle_text = self.text
+        return self._bundle
+
     def prompts(self):
-        """Reject missing, duplicate, unordered or empty chunk sections."""
-        import re
-        parts = re.split(r"(?m)^--8<--\[ Chunk ([1-9][0-9]*) \]--8<--------8<---------8<--------[ \t]*\r?$", self.text)
-        if parts[0].strip() or len(parts) < 3:
-            raise ValueError("Generate chunk prompts first, or use the exact Chunk N delimiter.")
-        result = []
-        for index in range(1, len(parts), 2):
-            if int(parts[index]) != len(result) + 1 or not parts[index + 1].strip():
-                raise ValueError("Chunk prompts must be nonempty and numbered consecutively from Chunk 1.")
-            result.append(parts[index + 1].strip())
-        return result
+        """Return every chunk's own text, rejecting missing, duplicate, unordered or empty chunks."""
+        return self.bundle().video_texts()
+
+    def phase_prompts(self, number):
+        """Return the sub-chunk texts authored for one chunk, keyed by phase number."""
+        listed = self.bundle().subchunks(number)
+        return {position: text for position, text in enumerate(listed, 1) if text}
 
     def get_chunk_prompt(self, number, previous_audio_transcription=None, prompt_stage="video"):
-        """Return authored text for either stage without editing it."""
+        """Return the authored text for one stage: its own, or the chunk's when it has none."""
         if prompt_stage not in ("audio", "video"):
             raise ValueError("Chunk prompt stage must be audio or video")
-        prompts = self.prompts()
-        if number < 1 or number > len(prompts):
-            raise ValueError("No manual prompt for Chunk %d; regenerate prompts for the current duration." % number)
-        return prompts[number - 1]
+        bundle = self.bundle()
+        return bundle.audio(number) if prompt_stage == "audio" else bundle.video(number)
 
-    @staticmethod
-    def format(prompts):
-        """Round-trip full prompts through the user-requested editor format."""
-        return "\n\n".join("--8<--[ Chunk %d ]--8<--------8<---------8<--------\n%s" % (index + 1, prompt) for index, prompt in enumerate(prompts))
+    @classmethod
+    def format(cls, prompts, phases=None, audio=None):
+        """Write the editor text for prompts that came from a producer that holds no markers."""
+        subchunks = []
+        for index, prompt in enumerate(prompts or ()):
+            authored = {}
+            if phases is not None and index < len(phases):
+                authored = phases[index] or {}
+            position_count = max([int(key) for key in authored] or [0])
+            listed = [""] * position_count
+            for number, text in authored.items():
+                listed[int(number) - 1] = str(text or "")
+            subchunks.append(listed)
+        return ChunkPromptBundle.from_chunks(prompts, audio, subchunks).formatted()
 
 
 class HREndlessLegacyChunkPrompts(io.ComfyNode):
@@ -105,12 +140,16 @@ class HREndlessLegacyChunkPrompts(io.ComfyNode):
     @classmethod
     def define_schema(cls):
         """Expose one persistent multiline editor and the common provider output."""
-        return io.Schema(node_id="HREndlessLegacyChunkPrompts", display_name="HR Endless Pre-production — Legacy Chunk Prompts", category="sampling/custom_sampling", inputs=[io.String.Input("chunk_prompts", default="", multiline=True)], outputs=[HRPreProduction.Output(display_name="pre_production")])
+        return io.Schema(node_id="HREndlessLegacyChunkPrompts", display_name="HR Endless Pre-production — Legacy Chunk Prompts", category="sampling/custom_sampling", inputs=[io.String.Input("chunk_prompts", default="", multiline=True), HRPreProduction.Input("pre_production", optional=True, tooltip="Optional director this node taps: with an empty editor the render runs it as if it were wired to the sampler, and the prompts it used are written back here.")], hidden=[io.Hidden.unique_id], outputs=[HRPreProduction.Output(display_name="pre_production"), io.String.Output(display_name="prompt")])
 
     @classmethod
-    def execute(cls, chunk_prompts=""):
-        """Return the editor contents without loading any inference model."""
-        return io.NodeOutput(LegacyChunkPrompts(chunk_prompts))
+    def execute(cls, chunk_prompts="", pre_production=None, unique_id=None):
+        """Return the editor contents without loading any inference model.
+
+        The text output is the editor's own text, markers and all, so anything downstream can read
+        the prompts as they stand or split them the way the sampler does.
+        """
+        return io.NodeOutput(LegacyChunkPrompts(chunk_prompts, pre_production, unique_id), chunk_prompts)
 
 
 class HREndlessLegacyPromptBake(io.ComfyNode):
@@ -118,43 +157,51 @@ class HREndlessLegacyPromptBake(io.ComfyNode):
 
     @classmethod
     def define_schema(cls):
-        """Resolve real graph inputs instead of guessing upstream widget values."""
-        return io.Schema(node_id="HREndlessLegacyPromptBake", category="sampling/custom_sampling", is_dev_only=True, is_output_node=True, inputs=[io.Int.Input("length", default=124, min=5), io.String.Input("reference_kinds", default="[]"), io.String.Input("prompt", force_input=True), io.Float.Input("fps", default=24.0), io.Int.Input("chunk_frames", default=124), io.Int.Input("video_continuation", default=22), io.String.Input("video_continuation_method"), io.String.Input("target_node"), io.String.Input("request_id")], outputs=[])
+        """Take the sampler's own sources and read the layout off them, never off the graph."""
+        return io.Schema(node_id="HREndlessLegacyPromptBake", category="sampling/custom_sampling", is_dev_only=True, is_output_node=True, inputs=[io.Latent.Input("latent_image"), io.Guider.Input("guider"), io.String.Input("prompt", force_input=True), io.Float.Input("fps", default=24.0), io.Int.Input("chunk_frames", default=124), io.Int.Input("video_continuation", default=22), io.String.Input("video_continuation_method"), io.String.Input("chunk_type"), io.String.Input("target_node"), io.String.Input("request_id")], outputs=[])
+
+    @staticmethod
+    def reference_refs(guider):
+        """Read the reference blocks the conditioner already recorded for this clip.
+
+        The sampler reads them from the positive conditioning's own metadata, so the baker reads
+        them the same way; a conditioner that records nothing simply contributes no references.
+        """
+        positive = (getattr(guider, "original_conds", None) or {}).get("positive") or ()
+        first = positive[0] if positive else None
+        if first is None:
+            return ()
+        # The sampler reads the metadata straight off the first positive entry; a conditioner that
+        # wraps it in ComfyUI's own (tensor, metadata) pair is read either way, and one that records
+        # nothing simply contributes no references.
+        fields = first if isinstance(first, (list, tuple)) else (first,)
+        metadata = next((field for field in reversed(fields) if isinstance(field, dict)), None)
+        if metadata is None:
+            return ()
+        return tuple(ref for ref in metadata.get("minimax_refs") or () if isinstance(ref, dict))
 
     @classmethod
-    def execute(cls, length, reference_kinds, prompt, fps, chunk_frames, video_continuation, video_continuation_method, target_node, request_id):
-        """Run the native planner and send complete editable prompts to the browser."""
+    def execute(cls, latent_image, guider, prompt, fps, chunk_frames, video_continuation, video_continuation_method, chunk_type, target_node, request_id):
+        """Ask the sampler's own planner for the layout, then send the editable prompts to the browser."""
         from .. import nodes
         from server import PromptServer
-        import json
-        kinds = json.loads(reference_kinds)
-        if not isinstance(kinds, list) or any(kind not in ("image", "video", "video_audio", "audio") for kind in kinds):
-            raise ValueError("Invalid H3 reference metadata")
-        # Match the native empty H3 node's upward temporal-grid rounding.
-        length = max(5, int(length))
-        length += (5 - length) % 17
-        video_t, audio_t = nodes._video_steps(length), nodes._audio_steps(length)
-        maximum = chunk_frames - (chunk_frames - 5) % 17
-        _, _, duration, _ = nodes._continuation_controls(0, 0, video_continuation, maximum)
-        taomate = video_continuation_method == nodes.VIDEO_CONTINUATION_METHOD_TAOMATE
-        masked = video_continuation_method == nodes.VIDEO_CONTINUATION_METHOD_MASKED_AV
-        if masked and duration >= maximum:
-            raise ValueError("video_continuation must be smaller than chunk_frames")
-        physical = masked and nodes.ENABLE_MASKED_AV_OVERLAP
-        plan = nodes._chunk_plan(video_t, audio_t, chunk_frames, duration) if physical else nodes._chunk_plan_without_overlap(video_t, audio_t, chunk_frames, duration if masked else 5)
-        if taomate:
-            from .taomate import TaoMateStreaming
-            plan = TaoMateStreaming.request_plan(video_t, audio_t, chunk_frames)
-        refs = [{"kind": kind} for kind in kinds]
-        video_number = 1 + sum(ref["kind"] in ("video", "video_audio") for ref in refs)
-        audio_number = 1 + sum(ref["kind"] in ("audio", "video_audio") for ref in refs)
-        picture_number = 1 + sum(ref["kind"] == "image" for ref in refs)
-        video_ref = duration > 0 and not masked and not taomate and nodes.INCLUDE_VIDEO1_REFERENCE
-        audio_ref = duration > 0 and not masked and not taomate
-        planned = nodes._planned_chunk_prompts(prompt, plan, plan, fps, duration if physical else 0, video_ref, audio_ref, bool(refs), video_number, audio_number, legacy=True)
-        prompts = []
-        for index, (local, _) in enumerate(planned):
-            continuation = index > 0
-            prompts.append(nodes._chunk_summary_prompt(local, prompt, continuation, picture_label="<Picture %d>" % picture_number if continuation and video_ref else None, video_label="<Video %d>" % video_number if continuation and video_ref else None, audio_label="<Audio %d>" % audio_number if continuation and audio_ref else None, boundary_keyframe=continuation and masked))
-        PromptServer.instance.send_sync("hr_endless_legacy_prompts", {"node_id": target_node, "request_id": request_id, "text": LegacyChunkPrompts.format(prompts)})
+        # The clip's own size, from the latent the sampler was given: the H3 latent carries video
+        # and audio stacked, so the first half is the video grid and the last is the audio one.
+        samples = latent_image["samples"]
+        streams = samples.unbind()
+        layout = nodes._chunk_prompt_layout(streams[0].shape[2], streams[-1].shape[-1], fps, chunk_frames, video_continuation, video_continuation_method, chunk_type, prompt, cls.reference_refs(guider))
+        # The cutter's own structure: the chunk texts, the teacher-audio texts and one text per
+        # sub-chunk, all as a provider-less render would encode them. The editor edits this text
+        # form, and a connected node hands the same structure back to the sampler.
+        bundle = layout["bundle"]
+        # What each chunk, and each of its sub-chunks, holds, so the editor knows the boxes that
+        # belong to this render even where a box is still empty.
+        phases = []
+        structure = []
+        for index, chunk in enumerate(layout["active_plan"]):
+            chunk_phases = chunk.get("phases") or (chunk,)
+            authored = bundle.subchunks(index + 1)
+            phases.append({number: authored[number - 1] for number in range(1, len(chunk_phases) + 1) if number - 1 < len(authored) and authored[number - 1]})
+            structure.append({"frames": [[int(phase.get("frame_start", chunk.get("frame_start", 0))), int(phase.get("frame_end", chunk.get("frame_end", 0)))] for phase in chunk_phases]})
+        PromptServer.instance.send_sync("hr_endless_legacy_prompts", {"node_id": target_node, "request_id": request_id, "text": bundle.formatted(), "structure": json.dumps({"taomate": bool(layout["use_taomate"]), "phases": structure, "audio": bool(layout["use_taomate"])})})
         return io.NodeOutput()

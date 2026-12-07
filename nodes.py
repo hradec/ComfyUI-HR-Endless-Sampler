@@ -110,6 +110,15 @@ MASKED_AV_AUDIO_FEATHER_TICKS = 0
 # after diagnosing the prefix behavior.
 TRIM_MASKED_AV_PREFIX = True
 COLOR_CORRECTION_MODES = ("disable", "chunk boundaries", "entire shots", "chunk boundaries + entire shots")
+# The H3 attention kernel menu. "auto" is PyTorch's own per-call choice and what every render
+# did before this setting; the rest pin one SDPA kernel for H3's attention calls only.
+# Kept in step with python/taomate.py's TAOMATE_ATTENTION_BACKENDS by a test.
+ATTENTION_BACKEND_OPTIONS = ("auto", "flash attention", "memory-efficient attention", "math", "cudnn attention")
+# How the sampler decides where one chunk ends and the next begins. "chunk_frames" uses the chunk
+# size above; "shot size" lets the source prompt's own [Shot N] marks define the seams, so every
+# chunk is one shot and chunk_frames stops taking part.
+CHUNK_TYPE_MODES = ("chunk_frames", "shot size")
+CHUNK_TYPE_SHOT_SIZE = "shot size"
 VIDEO_CONTINUATION_CANVASES = {
     label: tuple(int(value) for value in re.search(r"\((\d+)x(\d+)", label).groups())
     for label in VIDEO_CONTINUATION_RESOLUTIONS[1:]
@@ -278,6 +287,67 @@ ACTION_SLOW_SPEECH_INSTRUCTION = "speaking slowly, with pauses"
 # cache, so "much faster than before" is measurable to the model in a way a
 # second absolute band would not be.
 ACTION_FORCED_SPEECH_INSTRUCTION = "speaking much faster than before"
+
+
+# The sections the audio render needs, in the order the H3 prompt format writes them. The
+# teacher is what generates the room tone, the music bed and the non-diegetic audio, so its
+# prompt must carry all three; a chunk table or an LLM stage can drop one or keep a stale copy.
+AUDIO_PROMPT_SECTIONS = ("overall_soundscape", "non_diegetic_music", "non_diegetic_audio")
+PROMPT_SECTION_HEADERS = r"subject_definitions|summary|retention_analysis|detailed_description|integrated_multimodal_description|overall_soundscape|non_diegetic_music|non_diegetic_audio"
+
+
+def _prompt_section_pattern(field):
+    """Match one sound section: its header and its own block, and nothing after it.
+
+    The three sound sections are one block each in the H3 prompt format, so a section ends at
+    the next known header or at the first blank line, whichever comes first. Stopping there is
+    what keeps a replacement from swallowing prose or a dialogue group that follows it.
+    """
+    return re.compile(
+        r"(?im)^[ \t]*" + field + r"[ \t]*:"
+        r"(?:(?!\n[ \t]*\n)(?!^[ \t]*(?:" + PROMPT_SECTION_HEADERS + r")[ \t]*:).)*",
+        re.DOTALL,
+    )
+
+
+def _prompt_section_text(prompt, field):
+    """Return one section of a prompt verbatim, without its trailing blank lines."""
+    section = _prompt_section_pattern(field).search(str(prompt or ""))
+    return "" if section is None else section.group(0).strip()
+
+
+def _preserve_audio_prompt_sections(prompt, global_prompt, origin=""):
+    """Give a teacher-audio prompt the source's own sound sections, verbatim.
+
+    The audio render generates the soundscape, the music and the non-diegetic audio, so the
+    three sections that describe them must reach the audio teacher exactly as the owner wrote
+    them. A section the prompt already has is replaced by the source's own text; one it never
+    carried is appended in the canonical order. Prompts with nothing to change are returned
+    byte-identical, which is the case for every render whose audio prompt is already whole.
+    """
+    text = str(prompt or "")
+    source = str(global_prompt or "")
+    if not text or not source:
+        return text
+    changed = []
+    for field in AUDIO_PROMPT_SECTIONS:
+        wanted = _prompt_section_text(source, field)
+        if not wanted:
+            continue
+        current = _prompt_section_pattern(field).search(text)
+        if current is None:
+            text = text.rstrip() + "\n\n" + wanted + "\n"
+            changed.append("%s added" % field)
+            continue
+        # A section may legitimately be the last thing in the document, so compare the
+        # stripped text and stop there instead of rewriting an already correct section.
+        if current.group(0).strip() == wanted:
+            continue
+        text = text[:current.start()] + wanted + text[current.end():]
+        changed.append("%s replaced" % field)
+    if changed:
+        logging.info("TaoMate audio prompt keeps the source's sound sections (%s)%s.", ", ".join(changed), " for %s" % origin if origin else "")
+    return text
 
 
 def _preserve_global_prompt_sections(chunk_prompt, global_prompt):
@@ -1472,10 +1542,9 @@ class _LastRunReplayCache:
             if manifest.get("format") != REPLAY_CACHE_FORMAT:
                 return None, "cache format is obsolete"
             cached_fingerprint = dict(manifest.get("fingerprint") or {})
-            provider = cached_fingerprint.get("pre_production", {})
-            # Accept older manual-prompt caches that included the editor text.
-            if isinstance(provider, dict) and provider.get("provider") == "legacy-chunk-prompts":
-                cached_fingerprint["pre_production"] = {key: value for key, value in provider.items() if key != "text"}
+            # The provider's prompts are part of what a cached run means: an edited prompt makes the
+            # chunks rendered with the old one obsolete, rather than being reused behind the owner's
+            # back. Nothing is stripped from this comparison any more.
             if cached_fingerprint != fingerprint:
                 return None, "latent/chunk layout or continuation settings changed"
             initial = _replay_load_tensor_file(self.initial_path)
@@ -2004,9 +2073,39 @@ def _preview_shot_ranges(prompt, total_frames, preview_end, fps):
     return ranges
 
 
+def _shot_size_chunk_prompt(prompt, shots, content_start, frame_end):
+    """Return the chunk prompt for the one source shot a shot-mode chunk renders.
+
+    A shot-mode chunk is a fresh shot, so the chunk prompt is the prompt's own global
+    sections plus that shot's own prose: exactly one ``[Shot N]`` marker, still carrying
+    the source's own shot number but never an ``At MM:SS.mmm,`` stamp, and none of the
+    continuation, camera or repetition sentences the window planner adds for a chunk that
+    continues a shot the source already described. Never more than one shot.
+
+    The plan's seam is the shot start snapped to H3's token grid, so it can land a frame or
+    two to either side of the frame the prompt names: the shot this chunk renders is the one
+    whose own start is nearest the chunk's first content frame, never a neighbour's prose.
+    """
+    if not shots:
+        raise ValueError("Shot-mode chunk frames %d through %d have no prompt shot to render" % (content_start, frame_end - 1))
+    number, _start, _end, body = min(shots, key=lambda item: (abs(item[1] - content_start), item[1]))
+    field = _description_field(prompt)
+    description_start = field.end() if field is not None else 0
+    description_end_match = DESCRIPTION_END.search(prompt, description_start)
+    description_end = description_end_match.start() if description_end_match is not None else len(prompt)
+    if field is None:
+        marker = SHOT_MARKER.search(prompt, description_start, description_end)
+        if marker is None:
+            raise ValueError("MiniMax prompt has no description field or [Shot 1] marker")
+        replace_start = marker.start()
+    else:
+        replace_start = description_start
+    return prompt[:replace_start] + " [Shot %d] %s " % (number + 1, body.strip()) + prompt[description_end:]
+
+
 def _prompt_for_chunk(prompt, frame_start, frame_end, total_frames, fps, content_start=None, continuation=False,
                       drop_picture_anchors=False, continuation_video_label=None, continuation_audio_label=None,
-                      has_opening_frames=True, body_overrides=None):
+                      has_opening_frames=True, body_overrides=None, shot_size=False):
     """Build one canonical H3 prompt for a physical sampler chunk.
 
     Source cuts retain their global ``[Shot N]`` labels while ``At
@@ -2015,11 +2114,16 @@ def _prompt_for_chunk(prompt, frame_start, frame_end, total_frames, fps, content
     master-range, timeslice, reference-range, or synthetic shot-end language.
     This remains the deterministic preview/fallback planner. During normal
     sampling, Gemma replaces the complete local description for every chunk.
+
+    ``shot_size`` builds the chunk from the one source shot the chunk renders instead,
+    which is what chunk_type "shot size" asks for.
     """
     content_start = frame_start if content_start is None else content_start
     if drop_picture_anchors:
         prompt = _drop_picture_anchors(prompt)
     markers, shots, description_end = _parse_prompt_shots(prompt, total_frames, fps)
+    if shot_size:
+        return _shot_size_chunk_prompt(prompt, shots, content_start, frame_end)
     if not markers:
         if continuation_video_label is not None:
             return _video_continuation_prompt(prompt, continuation_video_label, continuation_audio_label)
@@ -2374,6 +2478,78 @@ def _silent_subchunk_prompts(chunk, transcript, chunk_prompt):
     return {number: without_dialogue for number in silent}
 
 
+def _authored_phase_prompts(bundle, number, chunk):
+    """Return the sub-chunk texts a bundle carries for one chunk, keyed by phase number.
+
+    A sub-chunk holding its chunk's own text is not an authored one: the render then prompts that
+    phase through its normal path, exactly as it did before any sub-chunk box existed.
+    """
+    if bundle is None:
+        return {}
+    phases = chunk.get("phases") or (chunk,)
+    authored = {}
+    for position, phase_text in enumerate(bundle.subchunks(number), 1):
+        text = str(phase_text or "").strip()
+        if text and text != bundle.video(number) and 1 <= position <= len(phases):
+            authored[position] = text
+    return authored
+
+
+def _phase_text_groups(phase_texts):
+    """Group a phase-to-text mapping by text, so one encode serves every phase sharing it."""
+    groups = []
+    for number in sorted(phase_texts):
+        text = phase_texts[number]
+        for known_text, numbers in groups:
+            if known_text == text:
+                numbers.append(number)
+                break
+        else:
+            groups.append((text, [number]))
+    return groups
+
+
+def _tapped_provider(pre_production):
+    """Decide which director renders a run, and which node is written back to.
+
+    A legacy provider with prompts in its editor is that run's director: the render uses the text as
+    it stands. With an empty editor and a director of its own wired in, that director renders instead
+    — exactly as if it were attached to the sampler — and the legacy node is where the prompts the
+    render used are written down. Returns the director to render with, and the node to write back to.
+    """
+    if pre_production is None or not callable(getattr(pre_production, "get_chunk_prompt", None)):
+        return pre_production, None
+    if str(getattr(pre_production, "text", "") or "").strip():
+        return pre_production, None
+    chained = getattr(pre_production, "provider", None)
+    if chained is None:
+        return pre_production, None
+    return chained, pre_production
+
+
+def _tapped_prompt_text(tap_prompts, tap_phases):
+    """Assemble the prompts a render used into the text a legacy node's editor holds."""
+    from .python.preproduction import LegacyChunkPrompts
+    numbers = sorted(tap_prompts)
+    if not numbers:
+        return ""
+    texts = [tap_prompts[number] for number in numbers]
+    phases = [dict(tap_phases.get(number) or {}) for number in numbers]
+    return LegacyChunkPrompts.format(texts, phases)
+
+
+def _write_back_tapped_prompts(tap_node, tap_prompts, tap_phases):
+    """Send the prompts this render used to the legacy node that replaced them, as they become final."""
+    from server import PromptServer
+    if PromptServer.instance is None or not getattr(tap_node, "node_id", None):
+        return
+    text = _tapped_prompt_text(tap_prompts, tap_phases)
+    if not text:
+        return
+    # No request id: this is a render writing down what it used, not an answer to the button.
+    PromptServer.instance.send_sync("hr_endless_legacy_prompts", {"node_id": tap_node.node_id, "request_id": "", "text": text, "structure": None})
+
+
 def _subchunk_transcript(phase, chunk, transcript):
     """Return the words the take spoke inside one sub-chunk's own audio window.
 
@@ -2391,7 +2567,7 @@ def _subchunk_transcript(phase, chunk, transcript):
     return " ".join(text for text in heard if text)
 
 
-def _publish_subchunk_prompts(preview_execution, range_item, index, silent_prompts, chunk, transcript):
+def _publish_subchunk_prompts(preview_execution, range_item, index, silent_prompts, chunk, transcript, phase_prompts=None, base_prompt=""):
     """Record what each sub-chunk of one chunk is prompted with, and what it heard.
 
     Every phase of a chunk shares one conditioning, so the silent sub-chunks are the only
@@ -2409,8 +2585,18 @@ def _publish_subchunk_prompts(preview_execution, range_item, index, silent_promp
         text = str(next(iter(silent_prompts.values()))).strip()
         range_item["subchunk_silent_numbers"] = numbers
         range_item["subchunk_silent_prompt"] = text
+    # What each sub-chunk is really prompted with, published for every phase that departs from the
+    # chunk's own text: the editor's wording where the owner wrote one, the dialogue-less text where
+    # a window heard nothing. A phase that is not listed is prompted with the chunk's text.
+    published = {}
+    for number, text_of_phase in (phase_prompts or {}).items():
+        spoken = str(text_of_phase or "").strip()
+        if spoken and spoken != str(base_prompt or "").strip():
+            published[str(int(number))] = spoken
+    if published:
+        range_item["subchunk_prompts"] = published
     if preview_execution is not None:
-        preview_execution.set_subchunk_prompts(index, range_item.get("subchunk_silent_numbers") or [], range_item.get("subchunk_silent_prompt") or "", transcripts)
+        preview_execution.set_subchunk_prompts(index, range_item.get("subchunk_silent_numbers") or [], range_item.get("subchunk_silent_prompt") or "", transcripts, published)
 
 
 def _legacy_dialogue_pieces(body, shot_start, shot_end, frame_start, frame_end, fps, dialogue_ranges=(), sampled_start=None, origin=None):
@@ -2883,20 +3069,21 @@ def _dialogue_phrase_was_spoken(phrase, heard_words):
     return all(any(_dialogue_same_word(word, heard_word) for heard_word in heard) for word in _dialogue_word_tokens(phrase))
 
 
-def _split_out_damaged_phrases(prompt, transcript):
-    """Give a failed take a second delivery, and never more than one.
+def _split_out_damaged_phrases(prompt, transcript, stage=1):
+    """Give a failed take a second delivery, one phrase wider with every stage.
 
     A group holding several phrases can lose the ones it has no room for, so the take is
-    asked again with two groups instead of one: the first phrase on its own when the first
-    phrase failed, otherwise the last phrase on its own, which is what puts the failed
-    phrase next to a shorter delivery. Three groups measured worse audio than the take they
-    were meant to fix, so the split stops at two and neither the words nor their order
-    change.
+    asked again with two groups instead of one. Stage one puts the failed side alone — the
+    first phrase when the first phrase failed, otherwise the last phrase — because three
+    groups measured worse audio than the take they were meant to fix. Stage two moves that
+    seam one phrase further in, so the second delivery carries the last two phrases (or the
+    first two when the first phrase failed). Neither the words nor their order change.
     """
     heard = _dialogue_word_tokens(transcript.get("text") if isinstance(transcript, dict) else transcript)
     if not heard:
         return str(prompt or "")
     isolated = []
+    stage = max(1, int(stage))
 
     def regroup(match):
         body = match.group(1)
@@ -2910,30 +3097,36 @@ def _split_out_damaged_phrases(prompt, transcript):
         if not damaged:
             return match.group(0)
         isolated.extend(phrases[index] for index in damaged)
-        # The first phrase failed: it speaks alone. Anything else failed: the last phrase
-        # speaks alone, so the failed phrase shares a shorter delivery either way.
-        cut = 1 if 0 in damaged else len(phrases) - 1
+        # The first phrase failed: it speaks alone first, then with its neighbour. Anything
+        # else failed: the last phrase speaks alone first, then with the one before it.
+        cut = stage if 0 in damaged else len(phrases) - stage
+        cut = max(1, min(len(phrases) - 1, cut))
         return " ".join(
             f"<d>{prefix}{group}</d>" for group in (" ".join(phrases[:cut]), " ".join(phrases[cut:]))
         )
 
     rebuilt = DIALOGUE_BLOCK.sub(regroup, str(prompt or ""))
     if isolated:
-        logging.info("HR Endless Sampler retry splits this group in two for the phrase(s) this take failed: %s", " | ".join(isolated))
+        logging.info("HR Endless Sampler retry %d splits this group in two for the phrase(s) this take failed: %s", stage, " | ".join(isolated))
     return rebuilt
 
 
-def _dialogue_retry_prompt(prompt, transcript=None):
+def _dialogue_retry_prompt(prompt, transcript=None, stage=1):
     """Rebuild a retry: the phrases the take missed get their own <d> group.
 
     A retry exists because the take dropped or garbled phrases, and there is a transcript
     saying which ones, so only those phrases are asked for on their own: a take that was
     fine keeps the prompt's own grouping, which is what stops the retry from rewriting
-    dialogue that never failed. The delivery band escalates in the same prompt, and not
-    a single word changes. Without a usable transcript the grouping is left alone.
+    dialogue that never failed. ``stage`` moves the seam one phrase deeper for every
+    further attempt, the delivery band escalates in the same prompt, and not a single word
+    changes. Always regroup the prompt the owner wrote, never a previous retry's output,
+    or the damage would be judged against groups the retry itself created.
     """
-    rebuilt = _split_out_damaged_phrases(prompt, transcript) if TOGGLE_SPLIT_DIALOGUE_PHRASES else prompt
-    return _escalate_speech_rate(rebuilt)
+    rebuilt = _split_out_damaged_phrases(prompt, transcript, stage) if TOGGLE_SPLIT_DIALOGUE_PHRASES else prompt
+    retry_instruction = ACTION_FORCED_SPEECH_INSTRUCTION
+    if re.search(r"(?i)\bspeaking quickly\b", str(prompt or "")):
+        retry_instruction = "speaking extremely fast without skipping any phrases or words"
+    return _escalate_speech_rate(rebuilt, retry_instruction)
 
 
 def _dialogue_phrase_groups(spoken):
@@ -3188,7 +3381,7 @@ def _legacy_static_camera_prompt(prompt, previous_prompt=None):
 
 def _planned_chunk_prompts(prompt, plan, active_plan, fps, guide_frames, video_continuation,
                            audio_continuation, ref2va, video_number, audio_number, legacy=False,
-                           include_dialogue_prefix=True):
+                           include_dialogue_prefix=True, shot_size=False):
     total_frames = plan[-1]["frame_end"]
     guide_enabled = guide_frames > 0
     planned = []
@@ -3202,7 +3395,10 @@ def _planned_chunk_prompts(prompt, plan, active_plan, fps, guide_frames, video_c
     action_piece_maps = {}
     slots_by_shot = {}
     plan_windows = tuple((other["frame_start"] + other.get("output_trim_frames", 0), other["frame_end"]) for other in active_plan)
-    if legacy:
+    # A shot-mode chunk is one whole shot, so no prose has to be shared between neighbours
+    # and nothing may be carried over from the shot the source already finished: the action
+    # table, the emitted-unit ledger and the camera reinforcement are all skipped.
+    if legacy and not shot_size:
         for number, start, end, body in source_shots:
             if not any(window[1] > start and window[0] < end for window in plan_windows):
                 continue
@@ -3228,7 +3424,7 @@ def _planned_chunk_prompts(prompt, plan, active_plan, fps, guide_frames, video_c
         # The first H3 video establishes the shot from the user's complete
         # source description, but dialogue still follows the output clock.
         # Later videos also slice visual action for continuation.
-        if legacy:
+        if legacy and not shot_size:
             body_overrides = {}
             for number, start, end, body in source_shots:
                 if start >= chunk["frame_end"] or end <= content_start:
@@ -3269,6 +3465,7 @@ def _planned_chunk_prompts(prompt, plan, active_plan, fps, guide_frames, video_c
             continuation_audio_label=continuation_audio_label,
             has_opening_frames=guide_enabled,
             body_overrides=body_overrides,
+            shot_size=shot_size,
         )
         chunk_prompt = _preserve_global_prompt_sections(chunk_prompt, prompt)
         debug_prompt = _debug_chunk_prompt(index, chunk, content_start, chunk_prompt, action_report="\n".join(action_lines))
@@ -3363,6 +3560,30 @@ def _remember_audio_teacher_transcript(range_item, attempt, transcript):
     return heard
 
 
+def _audio_teacher_retries_used(range_item):
+    """Count the retries this chunk's teacher audio has already spent.
+
+    ``_remember_audio_teacher_attempt`` writes the rejected take first and then every
+    retry, so the list holds one entry per take that has been sampled and the retries are
+    all of them but the rejected one.
+    """
+    attempts = range_item.get("audio_teacher_attempts") or ()
+    return max(0, len(attempts) - 1)
+
+
+def _audio_teacher_original_prompt(range_item):
+    """Return the prompt the owner wrote for this chunk, before any retry re-grouped it.
+
+    Every retry must regroup the owner's own text: regrouping a previous retry's output
+    would judge the damage against groups the retry itself created and could cut a group
+    into three.
+    """
+    attempts = range_item.get("audio_teacher_attempts") or ()
+    if attempts:
+        return str(attempts[0])
+    return str(range_item.get("audio_teacher_prompt") or range_item.get("h3_prompt") or "")
+
+
 def _remember_audio_teacher_attempt(range_item, retry_prompt, transcript=""):
     """Add one retry to a chunk's teacher-audio prompt sequence.
 
@@ -3431,6 +3652,24 @@ def _replace_dialogue_block_words(prompt, words, carried_prefix=False):
         return prompt[:start] + prompt[dialogue.end():]
     replacement = language_prefix.rstrip() + _dialogue_segment_text(words, carried_prefix)
     return prompt[:dialogue.start(1)] + replacement + prompt[dialogue.end(1):]
+
+
+def _prompt_asks_for_speech(prompt):
+    """Report whether a chunk prompt asks for any spoken line at all."""
+    return DIALOGUE_BLOCK.search(str(prompt or "")) is not None
+
+
+def _transcribe_teacher_take(transcriber, prompt, waveform, sample_rate):
+    """Transcribe a teacher take only when the prompt asks for words.
+
+    A chunk whose prompt carries no <d> group has nothing for Whisper to answer, and the take
+    cannot fail at words it was never asked for: transcribing it would pay the model load and
+    hand back noise to compare against an empty dialogue, which is exactly what makes a silent
+    chunk look mismatched and re-sample itself. The placeholder keeps every consumer's shape.
+    """
+    if not _prompt_asks_for_speech(prompt):
+        return {"text": "", "words": (), "language": None}
+    return transcriber.transcribe(waveform, sample_rate)
 
 
 def _transcript_is_certain(transcript):
@@ -3769,8 +4008,14 @@ def _prompt_with_gemma_description(prompt, description, drop_picture_anchors=Fal
     return rewritten
 
 
-def _chunk_summary_prompt(prompt, original_prompt, continuation, picture_label=None, video_label=None, audio_label=None, boundary_keyframe=False):
-    """Keep the source opening summary only for chunk one; rebuild later roles."""
+def _chunk_summary_prompt(prompt, original_prompt, continuation, picture_label=None, video_label=None, audio_label=None, boundary_keyframe=False, shot_size=False):
+    """Keep the source opening summary only for chunk one; rebuild later roles.
+
+    A shot-mode chunk renders a fresh shot, so the source's own summary stands unchanged and
+    none of the continuation roles a later chunk of one shot would be given apply.
+    """
+    if shot_size:
+        return prompt
     section = re.compile(r"(?im)^[ \t]*summary[ \t]*:[\s\S]*?(?=^[ \t]*(?:retention_analysis|detailed_description|integrated_multimodal_description|overall_soundscape|non_diegetic_music)[ \t]*:|\Z)")
     current = section.search(prompt)
     if not continuation:
@@ -3966,6 +4211,22 @@ def _encode_prompt(clip, prompt, images, positive, width, height, continuation, 
     if len(conditioning) != 1:
         raise ValueError("HR Endless Sampler expects one MiniMax H3 conditioning segment")
     return conditioning[0]
+
+
+def _reusable_positive_conditioning(positive, prompt, chunk_prompt, video_items=()):
+    """Reuse upstream pre-encoded positive conditioning when prompt and refs are unchanged."""
+    # Any appended Video1 reference or modified chunk prompt requires a fresh Qwen pass.
+    if video_items or not positive:
+        return None
+    if str(chunk_prompt or "").strip() != str(prompt or "").strip():
+        return None
+    first = positive[0]
+    if not isinstance(first, dict) or first.get("cross_attn") is None:
+        return None
+    metadata = {}
+    if first.get("minimax_token_tags") is not None:
+        metadata["minimax_token_tags"] = first["minimax_token_tags"]
+    return (first["cross_attn"], metadata)
 
 
 def _linear_ref2va_image_refs(refs, images, vae):
@@ -6412,6 +6673,222 @@ class _SamplerTiming:
         logging.info("\n".join(lines))
 
 
+def _chunk_prompt_layout(video_t, audio_t, fps, chunk_frames, video_continuation, video_continuation_method, chunk_type, prompt, refs, debug_start_chunk=0, debug_stop_chunk=0, legacy=True, include_dialogue_prefix=True, prompt_pre_production=True):
+    """Decide the chunks and the prompts a render will use, before any model is asked for one.
+
+    The sampler and the prompt editor's baker both call this. A graph has to produce the same
+    prompts with and without a provider attached, and the copy of this arithmetic the baker used
+    to carry on its own is exactly how the two drifted apart. What only a render can know - which
+    provider supplies prompts, and how many chunks it holds - stays with the caller.
+    """
+    use_taomate = video_continuation_method == VIDEO_CONTINUATION_METHOD_TAOMATE
+    video_continuation = int(video_continuation)
+    max_chunk_frames = chunk_frames - (chunk_frames - 5) % 17
+    requested_video_continuation = video_continuation
+    # The released UI has no keyframe or guide-overlap experiment left to enable, so only the
+    # continuation window survives the clamp.
+    context_keyframes, guide_overlap, video_continuation, guide_video_t = _continuation_controls(0, 0, video_continuation, max_chunk_frames)
+    if video_continuation != requested_video_continuation:
+        logging.info(
+            "HR Endless Sampler clamped video_continuation from %d to the effective chunk size %d.",
+            requested_video_continuation,
+            video_continuation,
+        )
+    warm_start_video_t = _video_steps(guide_overlap) if guide_overlap else 0
+    keyframe_duration_frames = context_keyframes
+    use_video_continuation = video_continuation > 0 and not use_taomate
+    use_masked_av_mode = (
+        use_video_continuation
+        and video_continuation_method == VIDEO_CONTINUATION_METHOD_MASKED_AV
+    )
+    use_masked_av_overlap = (
+        ENABLE_MASKED_AV_OVERLAP
+        and use_masked_av_mode
+    )
+    if use_masked_av_mode and not ENABLE_MASKED_AV_OVERLAP:
+        logging.info(
+            "HR Endless Sampler long masked AV overlap is temporarily disabled; using only a protected "
+            "native AV boundary keyframes, without full Video1 or Audio1 references."
+        )
+    # Both methods retain their packing prefix in outputs and previews.
+    keep_continuation_prefix = use_video_continuation and (not use_masked_av_mode or not TRIM_MASKED_AV_PREFIX)
+    if keep_continuation_prefix:
+        logging.warning(
+            "HR Endless Sampler prefix inspection is active: retaining each "
+            "video/audio prefix in its own chunk instead of trimming the repeated AV tail."
+        )
+    if use_masked_av_mode and video_continuation >= max_chunk_frames:
+        raise ValueError(
+            f"video_continuation ({video_continuation}) must be smaller than the effective chunk size "
+            f"({max_chunk_frames}) for {VIDEO_CONTINUATION_METHOD_MASKED_AV}"
+        )
+    include_video1_reference = (
+        use_video_continuation
+        and not use_masked_av_mode
+        and INCLUDE_VIDEO1_REFERENCE
+    )
+    # The native audio boundary keyframe replaces the broad <Audio N>
+    # reference in masked packing mode; it carries no prompt-visible role.
+    include_previous_audio_reference = use_video_continuation and not use_masked_av_mode
+    # A multi-frame MiniMax keyframe is anchored on the target timeline; it
+    # is not detached historical memory. Keep the same completed frames in
+    # the opening physical target interval and trim that truthful overlap
+    # after sampling. Native masked mode uses the selected continuation
+    # duration as its synthetic prefix; Video1 keeps its five-frame phase.
+    shot_frames = None
+    if chunk_type == CHUNK_TYPE_SHOT_SIZE:
+        # Each chunk becomes one source shot: the prompt's own [Shot N] starts are the
+        # seams, snapped to H3's token grid, and a prompt with no mark is one chunk.
+        source_frames = _pixel_frames(video_t)
+        shot_frames = [(start, end) for _number, start, end, _body in _parse_prompt_shots(prompt, source_frames, fps)[1]]
+        logging.info(
+            "HR Endless Sampler chunk_type=%s over %d frame(s): %s.",
+            CHUNK_TYPE_SHOT_SIZE,
+            source_frames,
+            "the whole video is one chunk, because the prompt has no [Shot] mark" if not shot_frames else "%d source shot(s) define the chunk seams" % len(shot_frames),
+        )
+    if use_taomate:
+        from .python.taomate import TaoMateStreaming
+        plan = TaoMateStreaming.request_plan(video_t, audio_t, chunk_frames, video_continuation, shot_frames)
+    elif use_masked_av_overlap:
+        plan = _chunk_plan(video_t, audio_t, chunk_frames, video_continuation)
+    elif context_keyframes:
+        plan = _chunk_plan(video_t, audio_t, chunk_frames, context_keyframes)
+    else:
+        plan = _chunk_plan_without_overlap(video_t, audio_t, chunk_frames, video_continuation if use_masked_av_mode else 5)
+    if shot_frames is not None:
+        # A shot can be shorter than the continuation window. Native masked packing copies the
+        # overlap inside the chunk, so that cannot work; TaoMate only carries history into the
+        # chunk, so a short shot stays usable and is reported instead.
+        short_chunks = []
+        for index, request in enumerate(plan):
+            length = request["frame_end"] - request["frame_start"] - request.get("output_trim_frames", 0)
+            if length < video_continuation:
+                short_chunks.append((index + 1, length))
+        if short_chunks and use_masked_av_mode:
+            raise ValueError(
+                "chunk_type %r: Chunk%s %s, smaller than video_continuation (%d frame(s)); "
+                "the %s method copies that overlap inside the chunk. Lengthen the shot, lower video_continuation, "
+                "or use the TaoMate method." % (
+                    CHUNK_TYPE_SHOT_SIZE,
+                    "s" if len(short_chunks) > 1 else "",
+                    ", ".join("%d (%d frames)" % item for item in short_chunks),
+                    video_continuation,
+                    VIDEO_CONTINUATION_METHOD_MASKED_AV,
+                )
+            )
+        if short_chunks:
+            logging.warning(
+                "HR Endless Sampler Chunk%s %s, smaller than video_continuation (%d frame(s)): the continuation window reaches into the earlier chunks.",
+                "s" if len(short_chunks) > 1 else "",
+                ", ".join("%d (%d frames)" % item for item in short_chunks),
+                video_continuation,
+            )
+    if debug_stop_chunk > len(plan):
+        raise ValueError(f"debug_stop_chunk is {debug_stop_chunk}, but this latent has only {len(plan)} chunks")
+    if debug_start_chunk > len(plan):
+        raise ValueError(f"debug_start_chunk is {debug_start_chunk}, but this latent has only {len(plan)} chunks")
+    if debug_start_chunk and debug_stop_chunk and debug_start_chunk > debug_stop_chunk:
+        raise ValueError("debug_start_chunk cannot be greater than debug_stop_chunk")
+    active_plan = plan if debug_stop_chunk == 0 else plan[:debug_stop_chunk]
+    original_refs = tuple(refs or ())
+    ref2va = bool(original_refs)
+    if len(active_plan) > 1 and (include_video1_reference or include_previous_audio_reference) and not ref2va:
+        raise ValueError("Experimental video conditioning requires positive conditioning from MiniMax H3 Reference to Video")
+    video_number = 1 + sum(ref["kind"] in ("video", "video_audio") for ref in original_refs)
+    audio_number = 1 + sum(ref["kind"] in ("audio", "video_audio") for ref in original_refs)
+    picture_number = 1 + sum(ref["kind"] == "image" for ref in original_refs)
+    # When prompt-pre-production is disabled, skip chunk/dialogue slicing and keep the raw prompt verbatim for every chunk.
+    if prompt_pre_production:
+        planned_prompts = _planned_chunk_prompts(prompt, plan, active_plan, fps, video_continuation if use_masked_av_overlap else context_keyframes, include_video1_reference, include_previous_audio_reference, ref2va, video_number, audio_number, legacy=legacy, include_dialogue_prefix=include_dialogue_prefix, shot_size=shot_frames is not None)
+    else:
+        raw_prompt = str(prompt or "")
+        planned_prompts = [(raw_prompt, _debug_chunk_prompt(index, chunk, chunk["frame_start"] + chunk.get("output_trim_frames", 0), raw_prompt)) for index, chunk in enumerate(active_plan)]
+    return _chunk_bundle_layout({
+        "video_continuation": video_continuation,
+        "context_keyframes": context_keyframes,
+        "guide_overlap": guide_overlap,
+        "guide_video_t": guide_video_t,
+        "max_chunk_frames": max_chunk_frames,
+        "warm_start_video_t": warm_start_video_t,
+        "keyframe_duration_frames": keyframe_duration_frames,
+        "use_taomate": use_taomate,
+        "use_video_continuation": use_video_continuation,
+        "use_masked_av_mode": use_masked_av_mode,
+        "use_masked_av_overlap": use_masked_av_overlap,
+        "keep_continuation_prefix": keep_continuation_prefix,
+        "include_video1_reference": include_video1_reference,
+        "include_previous_audio_reference": include_previous_audio_reference,
+        "shot_frames": shot_frames,
+        "plan": plan,
+        "active_plan": active_plan,
+        "ref2va": ref2va,
+        "original_refs": original_refs,
+        "video_number": video_number,
+        "audio_number": audio_number,
+        "picture_number": picture_number,
+        "planned_prompts": planned_prompts,
+        "prompt_pre_production": bool(prompt_pre_production),
+    }, prompt)
+
+
+def _native_chunk_summary(layout, index, prompt):
+    """The text one chunk is encoded with when no provider supplies one.
+
+    Both the render's own loop and the baker's call this, so a provider-less render and the
+    prompts the editor bakes cannot describe a chunk differently.
+    """
+    continuation = index > 0
+    return _chunk_summary_prompt(
+        layout["planned_prompts"][index][0],
+        prompt,
+        continuation,
+        picture_label=f"<Picture {layout['picture_number']}>" if continuation and layout["include_video1_reference"] else None,
+        video_label=f"<Video {layout['video_number']}>" if continuation and layout["include_video1_reference"] else None,
+        audio_label=f"<Audio {layout['audio_number']}>" if continuation and layout["include_previous_audio_reference"] else None,
+        boundary_keyframe=continuation and bool(layout["use_masked_av_mode"] or layout["context_keyframes"]),
+        shot_size=layout["shot_frames"] is not None,
+    )
+
+
+def _audio_stage_text(chunk_prompt):
+    """Return the text the teacher-audio stage renders one chunk with: the whole chunk prompt.
+
+    The owner's ruling: the audio stage hears every section, not a trimmed sound-only version. The
+    function stays because three things must remain the same text — the box the owner edits, the
+    prompt the render encodes, and what the preview shows — and because a wording of the audio
+    stage's own, if one is ever wanted, belongs in exactly one place.
+    """
+    return str(chunk_prompt or "")
+
+
+def _native_chunk_bundle(layout, prompt):
+    """Build the prompts a render with no provider uses, as the one chunk structure.
+
+    Every entry is a full prompt: the chunk's own text, the teacher-audio text and one text per
+    sub-chunk. A stage with nothing of its own still gets an entry, so a render never has to know
+    whether a chunk has an audio prompt or how many sub-chunks it holds.
+    """
+    from .python.chunk_prompts import ChunkPromptBundle
+    # When prompt-pre-production is off, keep the raw source prompt untouched without summary or section rewrites.
+    if layout.get("prompt_pre_production", True):
+        videos = [_preserve_global_prompt_sections(_native_chunk_summary(layout, index, prompt), prompt) for index in range(len(layout["active_plan"]))]
+    else:
+        raw_prompt = str(prompt or "")
+        videos = [raw_prompt for _chunk in layout["active_plan"]]
+    audio = [_audio_stage_text(text) for text in videos] if layout["use_taomate"] else None
+    # One sub-chunk text per phase, each one the chunk's own text until the owner writes otherwise;
+    # a render with no sub-chunks carries exactly one, which is what keeps that shape single.
+    subchunks = [[videos[index] for _phase in (chunk.get("phases") or (chunk,))] for index, chunk in enumerate(layout["active_plan"])]
+    return ChunkPromptBundle.from_chunks(videos, audio, subchunks)
+
+
+def _chunk_bundle_layout(layout, prompt):
+    """Return the layout with the prompts every part of the render reads attached to it."""
+    layout["bundle"] = _native_chunk_bundle(layout, prompt)
+    return layout
+
+
 class HREndlessSampler(SamplerCustomAdvanced):
     @classmethod
     def define_schema(cls):
@@ -6484,6 +6961,10 @@ class HREndlessSampler(SamplerCustomAdvanced):
                              tooltip="Stop after this 1-based chunk number and return the partial result. 0 samples every chunk."),
                 io.Int.Input("debug_start_chunk", default=0, min=0, max=10000, step=1,
                              tooltip="Resume or rerun from this 1-based chunk using the automatically recorded last-run recovery cache. Leave this at 0 to automatically continue a compatible interrupted render; nonzero forces a specific chunk for debugging."),
+                io.Combo.Input("attention_backend", options=list(ATTENTION_BACKEND_OPTIONS), default=ATTENTION_BACKEND_OPTIONS[0], tooltip="TaoMate only: which SDPA kernel the H3 attention calls use. auto keeps PyTorch's own per-call choice (flash, memory-efficient or math, picked from dtype, shape and free memory), which is what every render did before this setting. Any other value pins that kernel for H3's attention only, leaving Qwen and the VAEs on whatever ComfyUI chose; pinning makes two takes comparable, because the same kernel then produced both. The log names the setting and which kernels this build reports at every render start."),
+                io.Combo.Input("chunk_type", options=list(CHUNK_TYPE_MODES), default=CHUNK_TYPE_MODES[0], tooltip="Where each chunk ends: chunk_frames uses the chunk size above, shot size lets the source prompt's own [Shot N] marks decide, so every chunk is one shot and its length follows the shot. The marks give each shot's start, so a shot ends where the next one starts and the last shot ends with the video: there is never a leftover chunk and no short shot is merged. Without any [Shot] mark the whole video becomes one chunk. Requires a fresh cache when changed."),
+                io.Boolean.Input("prompt-pre-production", default=False, tooltip="Enable prompt pre-production (chunk/dialogue slicing, summary and reference rewriting, TaoMate audio-retry and silent sub-chunk prompt edits, and connected pre_production nodes). Disabled by default: every chunk, audio teacher pass, and sub-chunk receives the raw prompt verbatim."),
+                io.Boolean.Input("taomate_audio_teacher", default=True, tooltip="TaoMate only: run the separate audio teacher pass (requires sigmas starting at 1.0). Disable to generate or denoise audio normally alongside video with any sigma schedule (including partial-denoise V2V schedules)."),
             ],
             outputs=[
                 io.Latent.Output(display_name="output", tooltip="Raw assembled latent from every sampled chunk. Display color correction is applied only to decoded preview, image, and video output, never to this latent."),
@@ -6527,7 +7008,10 @@ class HREndlessSampler(SamplerCustomAdvanced):
                 compute_precision="default",
                 kv_cache_compression="turboquant4",
                 kv_remember="1,-2,-1",
+                attention_backend="auto",
+                chunk_type="chunk_frames",
                 audio_sr=False,
+                taomate_audio_teacher=True,
                 **_deprecated_inputs):
         use_taomate = video_continuation_method == VIDEO_CONTINUATION_METHOD_TAOMATE
         # This render has not chosen its teacher-audio policy yet; the preview
@@ -6535,11 +7019,13 @@ class HREndlessSampler(SamplerCustomAdvanced):
         _set_teacher_audio_cache_state("idle")
         taomate_backend = None
         taomate_kv_cache = None
+        audio_teacher_enabled = False
         audio_first_enabled = False
         if use_taomate:
-            from .python.taomate import TaoMateStreaming, TOGGLE_TAOMATE_DIVERGENCY_AUDIO_FIRST, TOGGLE_TAOMATE_DIVERGENCY_AUDIO_TRANSCRIPT_RETRY
-            audio_first_enabled = bool(TOGGLE_TAOMATE_DIVERGENCY_AUDIO_FIRST)
-            if audio_vae is None:
+            from .python.taomate import TaoMateStreaming, TOGGLE_TAOMATE_DIVERGENCY_AUDIO_FIRST, TOGGLE_TAOMATE_DIVERGENCY_AUDIO_TRANSCRIPT_RETRY, TAOMATE_AUDIO_TAKE_RETRIES, set_attention_backend, attention_backend_report
+            audio_teacher_enabled = bool(taomate_audio_teacher)
+            audio_first_enabled = bool(TOGGLE_TAOMATE_DIVERGENCY_AUDIO_FIRST) if audio_teacher_enabled else False
+            if audio_teacher_enabled and audio_vae is None:
                 raise ValueError("TaoMate dialogue feedback requires audio_vae to decode each teacher chunk for transcription")
             TaoMateStreaming.validate(guider)
             if debug_start_chunk:
@@ -6550,9 +7036,13 @@ class HREndlessSampler(SamplerCustomAdvanced):
             incoming_video, incoming_audio = incoming.unbind()
             if incoming_video.ndim != 5 or incoming_video.shape[1] != 24 or incoming_audio.ndim != 4 or incoming_audio.shape[1] != 32:
                 raise ValueError("TaoMate-H3 requires 24-channel video and 32-channel audio latents")
-            taomate_backend = TaoMateStreaming(kv_cache_compression=kv_cache_compression, kv_remember=kv_remember)
+            taomate_backend = TaoMateStreaming(kv_cache_compression=kv_cache_compression, kv_remember=kv_remember, audio_teacher=audio_teacher_enabled)
+            # Name the pinned kernel (or PyTorch's own choice) once per render, so two takes
+            # can be compared knowing whether the same attention kernel produced them.
+            logging.info("%s.", attention_backend_report())
+            set_attention_backend(attention_backend)
             guider = taomate_backend.patch_guider(guider)
-            logging.warning("TaoMate-H3: using supplied sampler %s and %d-step sigma schedule; fixed streaming geometry, CPU clean-KV cache and SDPA. Audio teacher uses the supplied model/LoRA and model shifts; audio-first=%s.", getattr(getattr(sampler, "sampler_function", None), "__name__", type(sampler).__name__), len(sigmas) - 1, audio_first_enabled)
+            logging.warning("TaoMate-H3: using supplied sampler %s and %d-step sigma schedule; fixed streaming geometry, CPU clean-KV cache and SDPA. audio-teacher=%s; audio-first=%s.", getattr(getattr(sampler, "sampler_function", None), "__name__", type(sampler).__name__), len(sigmas) - 1, audio_teacher_enabled, audio_first_enabled)
         if audio_sr and audio_vae is not None:
             AudioSR.ensure_installed()
         # Accept the former input name and value for existing API callers.
@@ -6566,7 +7056,7 @@ class HREndlessSampler(SamplerCustomAdvanced):
             guider = copy.copy(guider)
             guider.model_patcher = guider.model_patcher.clone()
             guider.model_patcher.set_model_compute_dtype(torch.float32)
-            if taomate_backend is not None:
+            if taomate_backend is not None and taomate_backend.audio_teacher is not None:
                 taomate_backend.audio_teacher.patcher.set_model_compute_dtype(torch.float32)
             guider.model_options = guider.model_patcher.model_options
             logging.info("HR Endless Sampler diffusion compute dtype override: torch.float32 (video and audio).")
@@ -6607,6 +7097,13 @@ class HREndlessSampler(SamplerCustomAdvanced):
         guide_overlap = 5
         video_continuation_enable = True
         qwen_full_history = False
+        # Hyphenated ComfyUI input name arrives via keyword catch-all; disabled by default.
+        prompt_pre_production = bool(_deprecated_inputs.get("prompt-pre-production", False))
+        # When prompt-pre-production is disabled, bypass any connected pre_production provider.
+        if not prompt_pre_production:
+            if pre_production is not None:
+                logging.info("HR Endless Sampler: prompt-pre-production is disabled; bypassing connected pre_production provider and keeping the raw prompt verbatim.")
+            pre_production = None
         if pre_production is not None and not callable(getattr(pre_production, "create_session", None)):
             raise ValueError("pre_production must be a callable HR Endless pre-production provider")
         cache_gemma_preproduction = bool(getattr(pre_production, "cache_gemma_preproduction", False))
@@ -6642,122 +7139,66 @@ class HREndlessSampler(SamplerCustomAdvanced):
             )
 
         video, audio = streams
-        context_keyframes = int(context_keyframes_enable) * context_keyframes
-        guide_overlap = int(guide_overlap_enable) * guide_overlap
-        video_continuation = int(video_continuation_enable) * video_continuation
-        max_chunk_frames = chunk_frames - (chunk_frames - 5) % 17
-        requested_video_continuation = video_continuation
-        context_keyframes, guide_overlap, video_continuation, guide_video_t = _continuation_controls(
-            context_keyframes,
-            guide_overlap,
-            video_continuation,
-            max_chunk_frames,
-        )
-        if video_continuation != requested_video_continuation:
-            logging.info(
-                "HR Endless Sampler clamped video_continuation from %d to the effective chunk size %d.",
-                requested_video_continuation,
-                video_continuation,
-            )
-        warm_start_video_t = _video_steps(guide_overlap) if guide_overlap else 0
-        keyframe_duration_frames = context_keyframes
-        use_video_continuation = video_continuation > 0 and not use_taomate
-        use_masked_av_mode = (
-            use_video_continuation
-            and video_continuation_method == VIDEO_CONTINUATION_METHOD_MASKED_AV
-        )
-        use_masked_av_overlap = (
-            ENABLE_MASKED_AV_OVERLAP
-            and use_masked_av_mode
-        )
-        if use_masked_av_mode and not ENABLE_MASKED_AV_OVERLAP:
-            logging.info(
-                "HR Endless Sampler long masked AV overlap is temporarily disabled; using only a protected "
-                "native AV boundary keyframes, without full Video1 or Audio1 references."
-            )
-        # Both methods retain their packing prefix in outputs and previews.
-        keep_continuation_prefix = use_video_continuation and (not use_masked_av_mode or not TRIM_MASKED_AV_PREFIX)
-        if keep_continuation_prefix:
-            logging.warning(
-                "HR Endless Sampler prefix inspection is active: retaining each "
-                "video/audio prefix in its own chunk instead of trimming the repeated AV tail."
-            )
-        if use_masked_av_mode and video_continuation >= max_chunk_frames:
-            raise ValueError(
-                f"video_continuation ({video_continuation}) must be smaller than the effective chunk size "
-                f"({max_chunk_frames}) for {VIDEO_CONTINUATION_METHOD_MASKED_AV}"
-            )
-        include_video1_reference = (
-            use_video_continuation
-            and not use_masked_av_mode
-            and INCLUDE_VIDEO1_REFERENCE
-        )
-        # The native audio boundary keyframe replaces the broad <Audio N>
-        # reference in masked packing mode; it carries no prompt-visible role.
-        include_previous_audio_reference = use_video_continuation and not use_masked_av_mode
-        # A multi-frame MiniMax keyframe is anchored on the target timeline; it
-        # is not detached historical memory. Keep the same completed frames in
-        # the opening physical target interval and trim that truthful overlap
-        # after sampling. Native masked mode uses the selected continuation
-        # duration as its synthetic prefix; Video1 keeps its five-frame phase.
-        if use_taomate:
-            plan = taomate_backend.request_plan(video.shape[2], audio.shape[-1], chunk_frames, video_continuation)
-        elif use_masked_av_overlap:
-            plan = _chunk_plan(video.shape[2], audio.shape[-1], chunk_frames, video_continuation)
-        elif context_keyframes:
-            plan = _chunk_plan(video.shape[2], audio.shape[-1], chunk_frames, context_keyframes)
-        else:
-            plan = _chunk_plan_without_overlap(
-                video.shape[2], audio.shape[-1], chunk_frames,
-                video_continuation if use_masked_av_mode else 5,
-            )
-        if debug_stop_chunk > len(plan):
-            raise ValueError(f"debug_stop_chunk is {debug_stop_chunk}, but this latent has only {len(plan)} chunks")
-        if debug_start_chunk > len(plan):
-            raise ValueError(f"debug_start_chunk is {debug_start_chunk}, but this latent has only {len(plan)} chunks")
-        if debug_start_chunk and debug_stop_chunk and debug_start_chunk > debug_stop_chunk:
-            raise ValueError("debug_start_chunk cannot be greater than debug_stop_chunk")
-        active_plan = plan if debug_stop_chunk == 0 else plan[:debug_stop_chunk]
+        # A legacy provider may hold a director of its own; with nothing in its editor that director
+        # takes over this render and the node becomes the place the prompts are written back to.
+        pre_production, tap_node = _tapped_provider(pre_production)
+        if tap_node is not None:
+            logging.info("HR Endless Sampler: the legacy prompt node is empty, so its own pre-production input runs and its prompts are written back to it.")
+        original_conds = guider.original_conds
+        positive = original_conds.get("positive")
+        if positive is None:
+            raise ValueError("HR Endless Sampler requires a standard guider with positive conditioning")
+        # Everything about the chunks and their prompts is decided in one place, shared with the
+        # prompt editor's baker, so a graph bakes exactly what it would render.
+        layout = _chunk_prompt_layout(video.shape[2], audio.shape[-1], fps, chunk_frames, video_continuation, video_continuation_method, chunk_type, prompt, positive[0].get("minimax_refs", ()), debug_start_chunk, debug_stop_chunk, legacy=pre_production is None or (use_taomate and audio_first_enabled), include_dialogue_prefix=not (use_taomate and audio_first_enabled), prompt_pre_production=prompt_pre_production)
+        video_continuation = layout["video_continuation"]
+        context_keyframes = layout["context_keyframes"]
+        guide_overlap = layout["guide_overlap"]
+        guide_video_t = layout["guide_video_t"]
+        max_chunk_frames = layout["max_chunk_frames"]
+        warm_start_video_t = layout["warm_start_video_t"]
+        keyframe_duration_frames = layout["keyframe_duration_frames"]
+        use_video_continuation = layout["use_video_continuation"]
+        use_masked_av_mode = layout["use_masked_av_mode"]
+        use_masked_av_overlap = layout["use_masked_av_overlap"]
+        keep_continuation_prefix = layout["keep_continuation_prefix"]
+        include_video1_reference = layout["include_video1_reference"]
+        include_previous_audio_reference = layout["include_previous_audio_reference"]
+        shot_frames = layout["shot_frames"]
+        plan = layout["plan"]
+        active_plan = layout["active_plan"]
+        ref2va = layout["ref2va"]
+        original_refs = layout["original_refs"]
+        video_number = layout["video_number"]
+        audio_number = layout["audio_number"]
+        picture_number = layout["picture_number"]
+        planned_prompts = layout["planned_prompts"]
+        # What each chunk, and each of its sub-chunks, ends up being prompted with this render.
+        tap_prompts = {}
+        tap_phases = {}
         _gemma_markers, gemma_shots, _gemma_description_end = _parse_prompt_shots(prompt, plan[-1]["frame_end"], fps)
         manual_prompts = pre_production if callable(getattr(pre_production, "get_chunk_prompt", None)) else None
         if manual_prompts is not None and len(manual_prompts.prompts()) != len(plan):
             raise ValueError(f"Manual prompts contain {len(manual_prompts.prompts())} chunks, but this render needs {len(plan)} {'TaoMate chunks' if use_taomate else 'chunks'}. Regenerate prompts for this layout.")
         gemma_director_needed = pre_production is not None and manual_prompts is None and bool(gemma_shots)
-
-        original_conds = guider.original_conds
-        positive = original_conds.get("positive")
-        if positive is None:
-            raise ValueError("HR Endless Sampler requires a standard guider with positive conditioning")
-        ref2va = bool(positive[0].get("minimax_refs"))
-        if len(active_plan) > 1 and (include_video1_reference or include_previous_audio_reference or qwen_full_history) and not ref2va:
-            raise ValueError("Experimental video conditioning requires positive conditioning from MiniMax H3 Reference to Video")
-        original_refs = positive[0].get("minimax_refs", ())
+        # One structure holds this render's prompts whichever producer made it: a provider that
+        # brought its own overwrites the cutter's, and every stage below reads it from here.
+        prompt_bundle = manual_prompts.bundle() if manual_prompts is not None else layout["bundle"]
+        if manual_prompts is not None:
+            planned_prompts = [(prompt_bundle.video(index + 1), _debug_chunk_prompt(index, chunk, chunk["frame_start"] + chunk.get("output_trim_frames", 0), prompt_bundle.video(index + 1))) for index, chunk in enumerate(active_plan)]
+        elif not prompt_pre_production:
+            # Preserve the raw source prompt verbatim, including any whitespace, for every chunk.
+            raw_prompt = str(prompt or "")
+            planned_prompts = [(raw_prompt, _debug_chunk_prompt(index, chunk, chunk["frame_start"] + chunk.get("output_trim_frames", 0), raw_prompt)) for index, chunk in enumerate(active_plan)]
+        else:
+            # Whatever producer supplied the prompts, the plan the rest of the render reports is
+            # the same structure it reads the stage texts from.
+            planned_prompts = [(text, item[1]) for text, item in zip(prompt_bundle.video_texts(), planned_prompts)]
         linear_original_refs = None
         if linear_color_compute and any(ref.get("kind") == "image" for ref in original_refs):
             # Ref2VA's DiT payload is distinct from Qwen's image tokens. Build
             # matching linear VAE latents once and install them per video below.
             linear_original_refs = _linear_ref2va_image_refs(original_refs, images, vae)
-        video_number = 1 + sum(ref["kind"] in ("video", "video_audio") for ref in original_refs)
-        audio_number = 1 + sum(ref["kind"] in ("audio", "video_audio") for ref in original_refs)
-        picture_number = 1 + sum(ref["kind"] == "image" for ref in original_refs)
-        planned_prompts = _planned_chunk_prompts(
-            prompt,
-            plan,
-            active_plan,
-            fps,
-            video_continuation if use_masked_av_overlap else context_keyframes,
-            include_video1_reference,
-            include_previous_audio_reference,
-            ref2va,
-            video_number,
-            audio_number,
-            legacy=pre_production is None or (use_taomate and audio_first_enabled),
-            include_dialogue_prefix=not (use_taomate and audio_first_enabled),
-        )
-        if manual_prompts is not None:
-            planned_prompts = [(manual_prompts.get_chunk_prompt(index + 1), _debug_chunk_prompt(index, chunk, chunk["frame_start"] + chunk.get("output_trim_frames", 0), manual_prompts.get_chunk_prompt(index + 1))) for index, chunk in enumerate(active_plan)]
-        elif use_taomate and audio_first_enabled:
-            planned_prompts = [(_preserve_global_prompt_sections(_chunk_summary_prompt(item[0], prompt, index > 0), prompt), item[1]) for index, item in enumerate(planned_prompts)]
         # What each chunk will actually say, in the log and in a file, before sampling.
         _log_chunk_prompts([item[0] for item in planned_prompts])
         if debug:
@@ -6854,7 +7295,8 @@ class HREndlessSampler(SamplerCustomAdvanced):
         replay_fingerprint["audio_feathered_overlap"] = audio_feathered_overlap
         replay_fingerprint["av_feather_version"] = 2
         replay_fingerprint["minimax_visual_cond_noise_aug"] = minimax_visual_cond_noise_aug
-        replay_fingerprint["pre_production"] = pre_production.fingerprint() if pre_production is not None else {"provider": "legacy-static-camera-v3"}
+        replay_fingerprint["prompt_pre_production"] = prompt_pre_production
+        replay_fingerprint["pre_production"] = pre_production.fingerprint() if pre_production is not None else ({"provider": "legacy-static-camera-v3"} if prompt_pre_production else {"provider": "raw-prompt-passthrough-v1"})
         # Precision comparisons must never restore chunks from a different compute mode.
         replay_fingerprint["compute_dtype"] = compute_dtype
         replay_fingerprint["video1_first_frame_picture"] = True
@@ -7190,16 +7632,24 @@ class HREndlessSampler(SamplerCustomAdvanced):
             keep_physical_prefix=keep_continuation_prefix,
             show_replaced_tail=bool(use_masked_av_mode and TRIM_MASKED_AV_PREFIX),
         )
-        for preview_range, planned_prompt in zip(preview_chunk_ranges, planned_prompts):
+        for index, (preview_range, planned_prompt) in enumerate(zip(preview_chunk_ranges, planned_prompts)):
             preview_range["subtitle"] = _preview_subtitle(planned_prompt[0])
-            preview_range["h3_prompt"] = planned_prompt[0].strip()
+            # What each stage will be handed, marked as a plan: the render replaces each field with
+            # the text it really encodes the moment that stage runs, so a chunk that has not been
+            # reached yet can never be mistaken for one that has.
+            preview_range["h3_prompt"] = prompt_bundle.video(index + 1).strip()
+            preview_range["h3_prompt_planned"] = True
             if use_taomate and audio_first_enabled:
-                preview_range["audio_teacher_prompt"] = planned_prompt[0].strip()
+                preview_range["audio_teacher_prompt"] = prompt_bundle.audio(index + 1).strip()
+                preview_range["audio_teacher_prompt_planned"] = True
         if use_taomate:
             for preview_range, taomate_chunk in zip(preview_chunk_ranges, active_plan):
                 preview_range["taomate_audio_first"] = bool(audio_first_enabled)
                 preview_range["taomate_completed_frames"] = 0
                 preview_range["taomate_phase_count"] = len(taomate_chunk.get("phases", (taomate_chunk,)))
+                # The chunk's own H3 video latents, so the tooltip can show how many frames of
+                # the plan they carry. The request keeps its tokens contiguous across phases.
+                preview_range["taomate_video_tokens"] = int(taomate_chunk.get("video_end", 0)) - int(taomate_chunk.get("video_start", 0))
                 preview_range["taomate_phase_work"] = [
                     phase["frame_end"] - TaoMateStreaming.frames(phase["video_start"])
                     for phase in taomate_chunk.get("phases", (taomate_chunk,))
@@ -7796,15 +8246,12 @@ class HREndlessSampler(SamplerCustomAdvanced):
                 # liked, while an edited chunk prompt always does. The same lengths
                 # are what the resume check measures the stored milestones against.
                 teacher_audio_chunk_ticks = [int(chunk["audio_end"]) - int(chunk["audio_start"]) for chunk in active_plan[:replay_sample_end]]
-                # What the key hashes is what the owner controls: the chunk prompts of
-                # their own table when there is one, otherwise the planned prompts, plus
-                # the per-chunk audio lengths that say how the audio is divided. Nothing
+                # What the key hashes is what the owner controls: the text each chunk's teacher
+                # audio is sampled with, from whichever producer supplied this render's prompts,
+                # plus the per-chunk audio lengths that say how the audio is divided. Nothing
                 # else — no model, LoRA, seed, sigmas, resolution, continuation or KV
                 # precision — may rebuild audio that was already approved.
-                if manual_prompts is not None:
-                    teacher_audio_key_prompts = [str(text) for text in manual_prompts.prompts()[:replay_sample_end]]
-                else:
-                    teacher_audio_key_prompts = [item[0] for item in planned_prompts[:replay_sample_end]]
+                teacher_audio_key_prompts = [str(text) for text in prompt_bundle.audio_texts()[:replay_sample_end]]
                 teacher_audio_key = _teacher_audio_key(teacher_audio_key_prompts, teacher_audio_chunk_ticks)
                 # The key decides every reuse, so make it auditable: when an audio
                 # rebuilds, this line says whether the prompts or the chunk lengths
@@ -7871,6 +8318,13 @@ class HREndlessSampler(SamplerCustomAdvanced):
                                     "start": int(preview_chunk_ranges[audio_index].get("start", 0)),
                                     "end": int(preview_chunk_ranges[audio_index].get("end", 0)),
                                     "prompt": _teacher_audio_chunk_prompt(preview_chunk_ranges, prompts, audio_index),
+                                    # Each stage's own text, so a refreshed browser shows what the
+                                    # audio stage and the video stage were really handed, and says
+                                    # which of them has not run yet.
+                                    "audio_teacher_prompt": str(preview_chunk_ranges[audio_index].get("audio_teacher_prompt") or ""),
+                                    "audio_teacher_prompt_planned": bool(preview_chunk_ranges[audio_index].get("audio_teacher_prompt_planned")),
+                                    "h3_prompt": str(preview_chunk_ranges[audio_index].get("h3_prompt") or ""),
+                                    "h3_prompt_planned": bool(preview_chunk_ranges[audio_index].get("h3_prompt_planned")),
                                     "subtitle": _preview_subtitle(_teacher_audio_chunk_prompt(preview_chunk_ranges, prompts, audio_index)),
                                     # The whole attempt sequence, so a refreshed
                                     # browser can still show the first take and
@@ -7881,6 +8335,7 @@ class HREndlessSampler(SamplerCustomAdvanced):
                                     "attempt_transcripts": [str(item or "") for item in (preview_chunk_ranges[audio_index].get("audio_teacher_attempt_transcripts") or [])],
                                     # The sub-chunks prompted without the dialogue, so
                                     # Ctrl+Shift still names them after a reload.
+                                    "subchunk_prompts": {str(key): str(value) for key, value in (preview_chunk_ranges[audio_index].get("subchunk_prompts") or {}).items()},
                                     "subchunk_silent_numbers": [int(number) for number in (preview_chunk_ranges[audio_index].get("subchunk_silent_numbers") or [])],
                                     "subchunk_silent_prompt": str(preview_chunk_ranges[audio_index].get("subchunk_silent_prompt") or ""),
                                     # What each sub-chunk's slice of the take heard, so
@@ -7951,27 +8406,27 @@ class HREndlessSampler(SamplerCustomAdvanced):
                                 )
                             else:
                                 teacher_audio_reason = prefix_reason or "the stored attention state for the earlier chunks is incomplete"
-                        if cached_teacher_audio is None:
-                            if teacher_audio_cache.stored_key() is None:
-                                _set_teacher_audio_cache_state("miss", teacher_audio_reason)
-                                logging.info("HR Endless Sampler has no reusable teacher audio: %s.", teacher_audio_reason)
-                            else:
-                                # The button asked for the cache but this render cannot
-                                # use it: say so, and let the new pass overwrite it.
-                                _set_teacher_audio_cache_state("incompatible", teacher_audio_reason)
-                                logging.warning("HR Endless Sampler cannot reuse the stored teacher audio and this render overwrites it: %s.", teacher_audio_reason)
-                        elif teacher_audio_resume or teacher_audio_kept_tail is not None:
-                            # The pass still runs, so this is not a reuse: the kept
-                            # chunks are restored and the teacher generates the rest.
-                            kept_chunks = teacher_audio_resume + (len(teacher_audio_kept_tail["prompts"]) if teacher_audio_kept_tail is not None else 0)
-                            _set_teacher_audio_cache_state(
-                                "resumed",
-                                _teacher_audio_resume_reason(teacher_audio_resume, replay_sample_end, teacher_audio_kept_tail is not None),
-                                kept_chunks,
-                            )
+                    if cached_teacher_audio is None:
+                        if teacher_audio_cache.stored_key() is None:
+                            _set_teacher_audio_cache_state("miss", teacher_audio_reason)
+                            logging.info("HR Endless Sampler has no reusable teacher audio: %s.", teacher_audio_reason)
                         else:
-                            teacher_audio_reused = True
-                            _set_teacher_audio_cache_state("reused", "reused the stored teacher audio for this render", replay_sample_end)
+                            # The button asked for the cache but this render cannot
+                            # use it: say so, and let the new pass overwrite it.
+                            _set_teacher_audio_cache_state("incompatible", teacher_audio_reason)
+                            logging.warning("HR Endless Sampler cannot reuse the stored teacher audio and this render overwrites it: %s.", teacher_audio_reason)
+                    elif teacher_audio_resume or teacher_audio_kept_tail is not None:
+                        # The pass still runs, so this is not a reuse: the kept
+                        # chunks are restored and the teacher generates the rest.
+                        kept_chunks = teacher_audio_resume + (len(teacher_audio_kept_tail["prompts"]) if teacher_audio_kept_tail is not None else 0)
+                        _set_teacher_audio_cache_state(
+                            "resumed",
+                            _teacher_audio_resume_reason(teacher_audio_resume, replay_sample_end, teacher_audio_kept_tail is not None),
+                            kept_chunks,
+                        )
+                    else:
+                        teacher_audio_reused = True
+                        _set_teacher_audio_cache_state("reused", "reused the stored teacher audio for this render", replay_sample_end)
 
                 # One unconditional line: whichever branch ran, the log says whether
                 # this render reused the stored audio and, when it did not, why. A
@@ -7985,13 +8440,31 @@ class HREndlessSampler(SamplerCustomAdvanced):
 
             def publish_settled_teacher_chunks(upto):
                 """Show the settled chunks in the preview exactly as recorded."""
+                # The stored pass carries what each kept chunk's takes heard beside their
+                # prompts, so a resumed render reads like the pass that produced them.
+                stored_chunks = ((cached_teacher_audio or {}).get("preview") or {}).get("chunks") or []
                 for audio_index in range(upto):
                     cached_prompt = audio_requested_prompts[audio_index]
                     preview_chunk_ranges[audio_index]["audio_teacher_prompt"] = cached_prompt.strip()
-                    preview_chunk_ranges[audio_index]["h3_prompt"] = cached_prompt.strip()
+                    preview_chunk_ranges[audio_index]["audio_teacher_prompt_planned"] = False
                     preview_chunk_ranges[audio_index]["subtitle"] = _preview_subtitle(cached_prompt)
+                    stored = stored_chunks[audio_index] if audio_index < len(stored_chunks) else {}
+                    stored_attempts = [str(item) for item in (stored.get("attempts") or ())]
+                    if len(stored_attempts) > 1:
+                        preview_chunk_ranges[audio_index]["audio_teacher_attempts"] = stored_attempts
+                    # A payload written before the hearings were renamed still holds what the
+                    # takes heard under the retry name, aligned the same way at the front.
+                    stored_heard = [str(item or "").strip() for item in (stored.get("attempt_transcripts") or stored.get("retry_transcripts") or ())]
+                    if any(stored_heard):
+                        preview_chunk_ranges[audio_index]["audio_teacher_attempt_transcripts"] = stored_heard
                     if preview_execution is not None:
-                        preview_execution.set_audio_prompt(audio_index, cached_prompt.strip(), preview_chunk_ranges[audio_index]["subtitle"])
+                        preview_execution.set_audio_prompt(
+                            audio_index,
+                            cached_prompt.strip(),
+                            preview_chunk_ranges[audio_index]["subtitle"],
+                            preview_chunk_ranges[audio_index].get("audio_teacher_attempts"),
+                            preview_chunk_ranges[audio_index].get("audio_teacher_attempt_transcripts"),
+                        )
                         cached_waveform, cached_rate = audio_observations[audio_index]
                         cached_range = preview_chunk_ranges[audio_index]
                         preview_execution.publish_chunk_audio_first(audio_index, cached_waveform, cached_rate, cached_range["start"], cached_range["end"])
@@ -8061,8 +8534,11 @@ class HREndlessSampler(SamplerCustomAdvanced):
                     """Request and encode the next prompt after the previous audio was heard."""
                     audio_chunk = active_plan[audio_index]
                     audio_content_start = audio_chunk["frame_start"] + audio_chunk.get("output_trim_frames", 0)
-                    if manual_prompts is not None:
-                        teacher_prompt = manual_prompts.get_chunk_prompt(audio_index + 1, previous_audio_transcription=audio_transcripts[-1]["text"] if audio_transcripts else None, prompt_stage="audio")
+                    if not prompt_pre_production:
+                        # Pass the raw prompt verbatim without stage reconciliation or section rewrites.
+                        teacher_prompt = str(prompt or "")
+                    elif manual_prompts is not None:
+                        teacher_prompt = prompt_bundle.audio(audio_index + 1)
                     elif gemma_director is not None:
                         # Audio is generated before video, so there are no prior
                         # video stills for this request. The transcript is the
@@ -8103,15 +8579,20 @@ class HREndlessSampler(SamplerCustomAdvanced):
                         comfy.model_management.unload_model_and_clones(clip.patcher)
                         result = gemma_director.direct(request, None, audio=audio_observations[-1] if audio_observations else None)
                         teacher_prompt = _prompt_with_gemma_description(prompt, result.detailed_description, drop_picture_anchors=bool(audio_index and not ref2va), summary=result.summary if audio_index else None)
-                        teacher_prompt = _preserve_global_prompt_sections(_chunk_summary_prompt(teacher_prompt, prompt, audio_index > 0), prompt)
+                        teacher_prompt = _preserve_global_prompt_sections(_chunk_summary_prompt(teacher_prompt, prompt, audio_index > 0, shot_size=shot_frames is not None), prompt)
                     else:
                         teacher_prompt = _native_prompt_for_stage(planned_prompts[audio_index][0], "audio", audio_requested_prompts[-1] if audio_index else None, audio_transcripts[-1] if audio_index else None)
+                    # The audio render needs the room tone, the music and the non-diegetic audio, so a
+                    # prompt this render derived for itself takes them from the source. A provider's own
+                    # audio prompt is the whole of what the stage hears: the owner wrote it.
+                    if prompt_pre_production and manual_prompts is None:
+                        teacher_prompt = _preserve_audio_prompt_sections(teacher_prompt, prompt, _chunk_span(audio_index + 1, audio_index + 1))
                     # The prompt's own <d> groups reach the model untouched: only a
                     # retry re-groups them, because a retry exists to speak phrases
                     # this take lost.
                     audio_requested_prompts.append(teacher_prompt)
                     preview_chunk_ranges[audio_index]["audio_teacher_prompt"] = teacher_prompt.strip()
-                    preview_chunk_ranges[audio_index]["h3_prompt"] = teacher_prompt.strip()
+                    preview_chunk_ranges[audio_index]["audio_teacher_prompt_planned"] = False
                     preview_chunk_ranges[audio_index]["subtitle"] = _preview_subtitle(teacher_prompt)
                     if preview_execution is not None:
                         preview_execution.set_audio_prompt(audio_index, teacher_prompt.strip(), preview_chunk_ranges[audio_index]["subtitle"])
@@ -8121,7 +8602,9 @@ class HREndlessSampler(SamplerCustomAdvanced):
                         # before sampling; its timed text is still authoritative.
                         encoded_teacher = _encode_prompt(clip, teacher_prompt, None, (), width, height, True)
                     else:
-                        encoded_teacher = _encode_prompt(clip, teacher_prompt, h3_images, positive, width, height, audio_index > 0)
+                        # Reuse upstream positive conditioning when prompt-pre-production is off so Ref2VA video refs pass through intact.
+                        reused_teacher = None if (prompt_pre_production or linear_color_compute) else _reusable_positive_conditioning(positive, prompt, teacher_prompt)
+                        encoded_teacher = reused_teacher if reused_teacher is not None else _encode_prompt(clip, teacher_prompt, h3_images, positive, width, height, audio_index > 0)
                     teacher_cond = {"cross_attn": encoded_teacher[0].detach().to(device="cpu")}
                     teacher_tags = encoded_teacher[1].get("minimax_token_tags")
                     if teacher_tags is not None:
@@ -8146,7 +8629,7 @@ class HREndlessSampler(SamplerCustomAdvanced):
                         comfy.model_management.unload_model_and_clones(guider.model_patcher)
                         comfy.model_management.unload_model_and_clones(clip.patcher)
                         waveform, sample_rate = taomate_backend.decode_audio_preview_segment(audio_vae, audio_latent, previous_latent, context_ticks, AUDIO_LATENT_FPS)
-                        recognized = audio_transcriber.transcribe(waveform, sample_rate)
+                        recognized = _transcribe_teacher_take(audio_transcriber, audio_requested_prompts[audio_index], waveform, sample_rate)
                         audio_transcripts.append(recognized)
                         audio_observations.append((waveform.detach().to(device="cpu"), int(sample_rate)))
                         expected_dialogue = _preview_subtitle(audio_requested_prompts[audio_index])
@@ -8155,9 +8638,11 @@ class HREndlessSampler(SamplerCustomAdvanced):
                         logging.info("TaoMate audio teacher transcript %d/%d (%s): expected=%r, heard=%r", audio_index + 1, replay_sample_end, "exact word match" if expected_words == heard_words else "review dialogue", expected_dialogue, recognized["text"])
                         # What this take heard belongs to the attempt it is: the rejected first
                         # take or the retry that replaced it.
-                        _remember_audio_teacher_transcript(audio_range, 1 if audio_index in audio_retried_chunks else 0, recognized["text"])
+                        heard = _remember_audio_teacher_transcript(audio_range, 1 if audio_index in audio_retried_chunks else 0, recognized["text"])
+                        if preview_execution is not None:
+                            preview_execution.set_audio_attempt_transcripts(audio_index, heard)
                         if audio_index in audio_retried_chunks and expected_words != heard_words:
-                            logging.warning("TaoMate audio teacher %d/%d still differs from its dialogue after one retry", audio_index + 1, replay_sample_end)
+                            logging.warning("TaoMate audio teacher %d/%d still differs from its dialogue after %d retries", audio_index + 1, replay_sample_end, _audio_teacher_retries_used(preview_chunk_ranges[audio_index]))
                         if preview_execution is not None:
                             if audio_index in audio_retried_chunks:
                                 preview_execution.set_audio_retry(audio_index, finished=True)
@@ -8174,28 +8659,34 @@ class HREndlessSampler(SamplerCustomAdvanced):
                     """Keep the words, ask for a much faster delivery, re-sample once."""
                     comfy.model_management.unload_model_and_clones(guider.model_patcher)
                     waveform, sample_rate = taomate_backend.decode_audio_preview_segment(audio_vae, audio_latent, previous_latent, context_ticks, AUDIO_LATENT_FPS)
-                    recognized = audio_transcriber.transcribe(waveform, sample_rate)
                     requested = audio_requested_prompts[audio_index]
+                    recognized = _transcribe_teacher_take(audio_transcriber, requested, waveform, sample_rate)
                     if _teacher_take_matches_dialogue(_preview_subtitle(requested), recognized["text"]):
                         return None
                     if not _transcript_is_certain(recognized):
                         logging.warning("Teacher audio transcript is uncertain; skipping prompt retry")
                         return None
-                    logging.warning("TaoMate audio teacher %d/%d dialogue mismatch; retrying once with the failed phrase(s) on their own and a faster delivery: expected=%r, heard=%r", audio_index + 1, replay_sample_end, _preview_subtitle(requested), recognized["text"])
+                    range_item = preview_chunk_ranges[audio_index]
+                    granted = _audio_teacher_retries_used(range_item)
+                    if granted >= TAOMATE_AUDIO_TAKE_RETRIES:
+                        logging.warning("TaoMate audio teacher %d/%d still differs from its dialogue after %d retries; accepting the last take", audio_index + 1, replay_sample_end, granted)
+                        return None
+                    logging.warning("TaoMate audio teacher %d/%d dialogue mismatch; retry %d of %d with the failed phrase(s) on their own, one phrase wider each time, and a faster delivery: expected=%r, heard=%r", audio_index + 1, replay_sample_end, granted + 1, TAOMATE_AUDIO_TAKE_RETRIES, _preview_subtitle(requested), recognized["text"])
                     # The words were missed, garbled or mis-timed, so they stay
                     # exactly as they are: only the phrases the transcript says the
                     # take failed are asked for on their own, so a take that spoke the
                     # rest correctly keeps the prompt's own grouping, and the delivery
-                    # changes. The take knows how fast it spoke, because its own audio
+                    # changes. Every retry re-groups the prompt the owner wrote — never
+                    # the previous retry's output — and moves that seam one phrase
+                    # deeper. The take knows how fast it spoke, because its own audio
                     # is in the retained KV cache, which is what makes a relative
                     # instruction meaningful in a way a second absolute band is not.
-                    retry_prompt = _dialogue_retry_prompt(requested, recognized)
+                    retry_prompt = _dialogue_retry_prompt(_audio_teacher_original_prompt(range_item), recognized, granted + 1)
                     logging.info("TaoMate audio teacher %d/%d asks H3 to speak much faster than before instead of re-cutting its dialogue.", audio_index + 1, replay_sample_end)
                     audio_retried_chunks.add(audio_index)
                     audio_requested_prompts[audio_index] = retry_prompt
                     attempts = _remember_audio_teacher_attempt(preview_chunk_ranges[audio_index], retry_prompt, recognized["text"])
                     preview_chunk_ranges[audio_index]["audio_teacher_prompt"] = retry_prompt.strip()
-                    preview_chunk_ranges[audio_index]["h3_prompt"] = retry_prompt.strip()
                     if preview_execution is not None:
                         preview_execution.set_audio_retry(audio_index)
                         preview_execution.set_audio_prompt(audio_index, retry_prompt.strip(), _preview_subtitle(retry_prompt), attempts, preview_chunk_ranges[audio_index]["audio_teacher_attempt_transcripts"])
@@ -8213,7 +8704,7 @@ class HREndlessSampler(SamplerCustomAdvanced):
                 # samples: a render that is stopped must still leave the newest,
                 # resumable cache behind rather than rows with no owner.
                 teacher_audio_cache.begin_pass(teacher_audio_key, replay_sample_end, teacher_audio_resume, keep_payload=teacher_audio_kept_tail is not None)
-                full_teacher_audio = taomate_backend.prepare_audio_first(audio_teacher_conditioning, audio_noise, video, active_plan[:replay_sample_end], sigmas, video_shift, audio_shift, on_status=(lambda message: preview_execution.set_phase(message)) if preview_execution is not None else None, on_progress=(lambda chunk_number, chunk_total, step, steps: preview_execution.set_phase("TaoMate: audio teacher %d/%d · step %d/%d" % (chunk_number, chunk_total, step, steps), chunk=chunk_number - 1, audio_step_ms=taomate_backend.audio_teacher.average_step_ms)) if preview_execution is not None else None, on_chunk_complete=publish_audio_first_chunk, on_audio_candidate=retry_audio_first_candidate if TOGGLE_TAOMATE_DIVERGENCY_AUDIO_TRANSCRIPT_RETRY and audio_vae is not None else None, start_index=teacher_audio_resume, prefix_segments=teacher_audio_prefix_segments, prefix_origin=cached_teacher_audio.get("audio_time_origin") if teacher_audio_resume and cached_teacher_audio else None, prime_records=teacher_audio_prime_records, on_kv_commit=teacher_audio_kv_capture, generate_count=1 if teacher_audio_kept_tail is not None else None)
+                full_teacher_audio = taomate_backend.prepare_audio_first(audio_teacher_conditioning, audio_noise, video, active_plan[:replay_sample_end], sigmas, video_shift, audio_shift, on_status=(lambda message: preview_execution.set_phase(message)) if preview_execution is not None else None, on_progress=(lambda chunk_number, chunk_total, step, steps: preview_execution.set_phase("TaoMate: audio teacher %d/%d · step %d/%d" % (chunk_number, chunk_total, step, steps), chunk=chunk_number - 1, audio_step_ms=taomate_backend.audio_teacher.average_step_ms)) if preview_execution is not None else None, on_chunk_complete=publish_audio_first_chunk, on_audio_candidate=retry_audio_first_candidate if prompt_pre_production and TOGGLE_TAOMATE_DIVERGENCY_AUDIO_TRANSCRIPT_RETRY and audio_vae is not None else None, start_index=teacher_audio_resume, prefix_segments=teacher_audio_prefix_segments, prefix_origin=cached_teacher_audio.get("audio_time_origin") if teacher_audio_resume and cached_teacher_audio else None, prime_records=teacher_audio_prime_records, on_kv_commit=teacher_audio_kv_capture, generate_count=1 if teacher_audio_kept_tail is not None else None)
                 if teacher_audio_kept_tail is not None and full_teacher_audio is not None:
                     # The chunks after the edited one keep exactly the audio the owner
                     # already approved, so the pass products are completed here: the
@@ -8455,7 +8946,7 @@ class HREndlessSampler(SamplerCustomAdvanced):
                                 live_console_bar=True,
                             ) as preparation_progress:
                                 gemma_director.render_context.update({"chunk_index": index, "chunk": chunk, "previous_video": previous_video, "previous_audio": previous_audio, "previous_frames": previous_decoded_frames, "observation_frames": observation_frames})
-                                if use_taomate and not audio_first_enabled:
+                                if use_taomate and audio_teacher_enabled and not audio_first_enabled:
                                     audio_request = dict(request)
                                     audio_request["prompt_stage"] = "audio"
                                     audio_request["summary_required_tasks"] = [task for task in request["summary_required_tasks"] if task in ("audio reference", "audio reuse")]
@@ -8463,7 +8954,7 @@ class HREndlessSampler(SamplerCustomAdvanced):
                                     audio_request["conditioning_context"] = "Teacher audio prompt request. Previous video stills describe the scene; previous decoded audio and its transcript establish delivery and already spoken words. This request does not sample video; use only audio reference roles actually supplied by the source prompt."
                                     audio_result = gemma_director.direct(audio_request, observation_frames, progress_callback=preparation_progress.update_token_progress, audio=audio_observations[index - 1] if 0 < index <= len(audio_observations) else None)
                                     chunk_audio_prompt = _prompt_with_gemma_description(prompt, audio_result.detailed_description, drop_picture_anchors=continuation and not ref2va, summary=audio_result.summary if continuation else None)
-                                    chunk_audio_prompt = _preserve_global_prompt_sections(_chunk_summary_prompt(chunk_audio_prompt, prompt, continuation), prompt)
+                                    chunk_audio_prompt = _preserve_global_prompt_sections(_chunk_summary_prompt(chunk_audio_prompt, prompt, continuation, shot_size=shot_frames is not None), prompt)
                                 result = gemma_director.direct(
                                     request,
                                     observation_frames,
@@ -8485,7 +8976,7 @@ class HREndlessSampler(SamplerCustomAdvanced):
                                 index + 1,
                                 len(active_plan),
                             )
-                        if continuation and ref2va:
+                        if continuation and ref2va and shot_frames is None:
                             gemma_description = _reinforce_static_shot_grade(gemma_description, gemma_shots, content_start)
                         gemma_retention_analysis = (
                             _chunk_retention_analysis(result.retention_analysis)
@@ -8895,24 +9386,39 @@ class HREndlessSampler(SamplerCustomAdvanced):
                     chunk_prompt, debug_prompt = planned_prompts[index]
                     if gemma_report is not None:
                         debug_prompt = _debug_chunk_prompt(index, chunk, content_start, chunk_prompt, gemma_report)
-                # Native audio-first text is already finalized before teacher audio.
-                # Requesting it again for video must return exactly the same text.
-                if use_taomate and audio_first_enabled and gemma_director is None:
-                    chunk_prompt = manual_prompts.get_chunk_prompt(index + 1, previous_audio_transcription=audio_transcripts[index - 1]["text"] if index else None, prompt_stage="video") if manual_prompts is not None else _native_prompt_for_stage(planned_prompts[index][0], "video", audio_requested_prompts[index - 1] if index else None, audio_transcripts[index - 1] if index else None)
+                # When prompt-pre-production is off, keep the raw prompt verbatim without stage reconciliation or section rewrites.
+                if not prompt_pre_production:
+                    chunk_prompt = str(prompt or "")
+                elif use_taomate and audio_first_enabled and gemma_director is None:
+                    chunk_prompt = prompt_bundle.video(index + 1) if manual_prompts is not None else _native_prompt_for_stage(prompt_bundle.video(index + 1), "video", audio_requested_prompts[index - 1] if index else None, audio_transcripts[index - 1] if index else None)
                 elif manual_prompts is not None:
-                    chunk_prompt = manual_prompts.get_chunk_prompt(index + 1, previous_audio_transcription=audio_transcripts[index - 1]["text"] if index and audio_transcripts else None, prompt_stage="video")
+                    chunk_prompt = prompt_bundle.video(index + 1)
                 else:
-                    chunk_prompt = _chunk_summary_prompt(chunk_prompt, prompt, continuation, picture_label=continuation_picture_label, video_label=f"<Video {video_number}>" if continuation and include_video1_reference else None, audio_label=f"<Audio {audio_number}>" if continuation and include_previous_audio_reference else None, boundary_keyframe=continuation and bool(use_masked_av_mode or context_keyframes))
-                if not (use_taomate and audio_first_enabled and gemma_director is None):
+                    # The same helper the prompt editor's baker calls, so a chunk cannot be worded
+                    # one way here and another way there.
+                    chunk_prompt = prompt_bundle.video(index + 1)
+                if prompt_pre_production and not (use_taomate and audio_first_enabled and gemma_director is None):
                     chunk_prompt = _preserve_global_prompt_sections(chunk_prompt, prompt)
-                if use_taomate and not audio_first_enabled:
-                    if manual_prompts is not None:
-                        chunk_audio_prompt = manual_prompts.get_chunk_prompt(index + 1, previous_audio_transcription=audio_transcripts[index - 1]["text"] if index and audio_transcripts else None, prompt_stage="audio")
+                if use_taomate and audio_teacher_enabled and not audio_first_enabled:
+                    if not prompt_pre_production:
+                        chunk_audio_prompt = chunk_prompt
+                    elif manual_prompts is not None:
+                        chunk_audio_prompt = prompt_bundle.audio(index + 1)
                     elif gemma_director is None:
                         chunk_audio_prompt = _native_prompt_for_stage(chunk_prompt, "audio", audio_requested_prompts[index - 1] if index else None, audio_transcripts[index - 1] if index and audio_transcripts else None)
                         chunk_prompt = _native_prompt_for_stage(chunk_prompt, "video", audio_requested_prompts[index - 1] if index else None, audio_transcripts[index - 1] if index and audio_transcripts else None)
+                    else:
+                        # A director that authored one text for this chunk has the audio stage hear
+                        # that same text: it is this render's own prompt, not the cutter's.
+                        chunk_audio_prompt = chunk_prompt
+                    # An audio prompt the owner wrote is the whole of what the audio stage hears; a
+                    # prompt this render derived for itself is completed from the source with the room
+                    # tone, the music and the non-diegetic audio it describes.
+                    if prompt_pre_production and manual_prompts is None:
+                        chunk_audio_prompt = _preserve_audio_prompt_sections(chunk_audio_prompt, prompt, _chunk_span(index + 1, index + 1))
                     audio_requested_prompts.append(chunk_audio_prompt)
                     preview_chunk_ranges[index]["audio_teacher_prompt"] = chunk_audio_prompt.strip()
+                    preview_chunk_ranges[index]["audio_teacher_prompt_planned"] = False
                     if preview_execution is not None:
                         preview_execution.set_audio_prompt(index, chunk_audio_prompt.strip(), _preview_subtitle(chunk_audio_prompt))
                 if use_taomate and audio_first_enabled and pre_production is None and TOGGLE_TAOMATE_DIVERGENCY_AUDIO_TRANSCRIPT_RETRY:
@@ -8940,7 +9446,15 @@ class HREndlessSampler(SamplerCustomAdvanced):
                         gemma_system_logged = True
                 if debug:
                     logging.info("HR Endless Sampler debug:\n%s", debug_prompt)
+                # The video stage's own text, published as the text this stage encodes: the audio
+                # pass writes its own field, so the panel shows no stage a prompt it never saw.
                 preview_chunk_ranges[index]["h3_prompt"] = chunk_prompt
+                preview_chunk_ranges[index]["h3_prompt_planned"] = False
+                if preview_execution is not None:
+                    preview_execution.set_video_prompt(index, chunk_prompt.strip(), _preview_subtitle(chunk_prompt))
+                if tap_node is not None:
+                    tap_prompts[index] = chunk_prompt
+                    _write_back_tapped_prompts(tap_node, tap_prompts, tap_phases)
                 if vram_monitor is not None:
                     vram_monitor.report(
                         f"chunk {index + 1}/{len(active_plan)} before Qwen encode",
@@ -8951,15 +9465,17 @@ class HREndlessSampler(SamplerCustomAdvanced):
                             "DiT video references": video_refs,
                         },
                     )
-                qwen_message = f"{chunk_label}: encoding conditioning with Qwen"
+                # Reuse upstream pre-encoded positive conditioning when prompt-pre-production is off and no Video1 ref is appended.
+                reused_prompt = None if (prompt_pre_production or linear_color_compute) else _reusable_positive_conditioning(positive, prompt, chunk_prompt, video_items)
+                qwen_message = f"{chunk_label}: reusing pre-encoded conditioning" if reused_prompt is not None else f"{chunk_label}: encoding conditioning with Qwen"
                 logging.info("HR Endless Sampler: %s.", qwen_message)
                 if preview_execution is not None:
                     preview_execution.set_phase(qwen_message, chunk=index)
                 timer_started = time.perf_counter()
                 try:
-                    encoded_prompt = _encode_prompt(clip, chunk_prompt, h3_images, positive, width, height, continuation, video_items)
+                    encoded_prompt = reused_prompt if reused_prompt is not None else _encode_prompt(clip, chunk_prompt, h3_images, positive, width, height, continuation, video_items)
                     per_chunk_audio_conditioning = None
-                    if use_taomate and not audio_first_enabled:
+                    if use_taomate and audio_teacher_enabled and not audio_first_enabled:
                         encoded_audio_prompt = encoded_prompt if chunk_audio_prompt == chunk_prompt else _encode_prompt(clip, chunk_audio_prompt, h3_images, positive, width, height, continuation, video_items)
                         per_chunk_audio_conditioning = {"cross_attn": encoded_audio_prompt[0].detach().to(device="cpu")}
                 finally:
@@ -8975,7 +9491,7 @@ class HREndlessSampler(SamplerCustomAdvanced):
                         tuple(qwen_cross_attn.shape),
                         qwen_cross_attn.numel() * qwen_cross_attn.element_size() / (1024 ** 2),
                     )
-                retry_video_items = video_items if use_taomate and not audio_first_enabled and TOGGLE_TAOMATE_DIVERGENCY_AUDIO_TRANSCRIPT_RETRY else None
+                retry_video_items = video_items if prompt_pre_production and use_taomate and audio_teacher_enabled and not audio_first_enabled and TOGGLE_TAOMATE_DIVERGENCY_AUDIO_TRANSCRIPT_RETRY else None
                 # The audio-first pass finished before this video pass, so the take's own
                 # word times are here to say which sub-chunks carry speech. The other flow
                 # learns them inside the chunk, where publish_chunk_teacher_audio fills the
@@ -9029,20 +9545,39 @@ class HREndlessSampler(SamplerCustomAdvanced):
                     # dialogue: H3 animates the mouth from the prompt, and every phase of a
                     # chunk otherwise shares one conditioning. Only the silent sub-chunks
                     # change, and they share one dialogue-less text and one encode.
-                    silent_prompts = _silent_subchunk_prompts(chunk, audio_transcripts[index] if index < len(audio_transcripts) else None, chunk_prompt)
-                    _publish_subchunk_prompts(preview_execution, preview_chunk_ranges[index], index, silent_prompts, chunk, audio_transcripts[index] if index < len(audio_transcripts) else None)
-                    if silent_prompts:
+                    transcript = audio_transcripts[index] if index < len(audio_transcripts) else None
+                    # Skip silent sub-chunk dialogue stripping and authored phase overrides when prompt-pre-production is off.
+                    silent_prompts = _silent_subchunk_prompts(chunk, transcript, chunk_prompt) if prompt_pre_production else {}
+                    phase_texts = _authored_phase_prompts(prompt_bundle, index + 1, chunk) if prompt_pre_production else {}
+                    authored_numbers = sorted(phase_texts)
+                    for number, text in (silent_prompts or {}).items():
+                        phase_texts.setdefault(number, text)
+                    _publish_subchunk_prompts(preview_execution, preview_chunk_ranges[index], index, silent_prompts, chunk, transcript, phase_texts, chunk_prompt)
+                    for text, numbers in _phase_text_groups(phase_texts):
+                        if text == str(chunk_prompt or "").strip():
+                            continue
                         comfy.model_management.unload_model_and_clones(guider.model_patcher)
-                        encoded_silent = _encode_prompt(clip, next(iter(silent_prompts.values())), h3_images, positive, width, height, continuation, phase_references)
+                        encoded_phase = _encode_prompt(clip, text, h3_images, positive, width, height, continuation, phase_references)
                         comfy.model_management.unload_model_and_clones(clip.patcher)
-                        for number in silent_prompts:
-                            phase_conditionings[number] = chunk_conditions(encoded_silent)
+                        for number in numbers:
+                            phase_conditionings[number] = chunk_conditions(encoded_phase)
+                    if silent_prompts:
                         logging.info(
                             "HR Endless Sampler chunk %d/%d has no speech in sub-chunk(s) %s, so their prompts drop the dialogue.",
                             index + 1,
                             len(active_plan),
                             ", ".join(str(number) for number in sorted(silent_prompts)),
                         )
+                    if authored_numbers:
+                        logging.info(
+                            "HR Endless Sampler chunk %d/%d uses the editor's own text for sub-chunk(s) %s.",
+                            index + 1,
+                            len(active_plan),
+                            ", ".join(str(number) for number in authored_numbers),
+                        )
+                    if tap_node is not None:
+                        tap_phases[index] = dict(phase_texts)
+                        _write_back_tapped_prompts(tap_node, tap_prompts, tap_phases)
 
                 # Every dependency on the previous sampler container has now
                 # been converted into the bounded guide/reference tensors in
@@ -9118,15 +9653,17 @@ class HREndlessSampler(SamplerCustomAdvanced):
                                     if previous_teacher is not None:
                                         previous_teacher = previous_teacher.to(device=audio_latent.device, dtype=audio_latent.dtype)
                                     waveform, sample_rate = taomate_backend.decode_audio_preview_segment(audio_vae, audio_latent, previous_teacher, chunk["context_audio_t"], AUDIO_LATENT_FPS)
-                                    recognized = audio_transcriber.transcribe(waveform, sample_rate)
+                                    recognized = _transcribe_teacher_take(audio_transcriber, audio_requested_prompts[audio_index], waveform, sample_rate)
                                     audio_transcripts.append(recognized)
                                     audio_observations.append((waveform.detach().to(device="cpu"), int(sample_rate)))
                                     logging.info("TaoMate audio teacher transcript %d/%d: expected=%r, heard=%r", audio_index + 1, len(active_plan), _preview_subtitle(audio_requested_prompts[audio_index]), recognized["text"])
                                     # What this take heard belongs to the attempt it is: the
                                     # rejected first take or the retry that replaced it.
-                                    _remember_audio_teacher_transcript(preview_chunk_ranges[audio_index], 1 if audio_index in audio_retried_chunks else 0, recognized["text"])
+                                    heard = _remember_audio_teacher_transcript(preview_chunk_ranges[audio_index], 1 if audio_index in audio_retried_chunks else 0, recognized["text"])
+                                    if preview_execution is not None:
+                                        preview_execution.set_audio_attempt_transcripts(audio_index, heard)
                                     if audio_index in audio_retried_chunks and re.findall(r"\w+(?:['’]\w+)?", _preview_subtitle(audio_requested_prompts[audio_index]).casefold()) != re.findall(r"\w+(?:['’]\w+)?", recognized["text"].casefold()):
-                                        logging.warning("TaoMate audio teacher %d/%d still differs from its dialogue after one retry", audio_index + 1, len(active_plan))
+                                        logging.warning("TaoMate audio teacher %d/%d still differs from its dialogue after %d retries", audio_index + 1, len(active_plan), _audio_teacher_retries_used(preview_chunk_ranges[audio_index]))
                                     teacher_audio_latents.clear()
                                     teacher_audio_latents[audio_index] = audio_latent.detach().to(device="cpu")
                                     audio_teacher_preview_chunks[audio_index] = (waveform, sample_rate)
@@ -9135,18 +9672,21 @@ class HREndlessSampler(SamplerCustomAdvanced):
                                             preview_execution.set_audio_retry(audio_index, finished=True)
                                         audio_range = preview_chunk_ranges[audio_index]
                                         preview_execution.publish_chunk_audio_first(audio_index, waveform, sample_rate, audio_range["start"], audio_range["end"])
-                                    # This chunk's own take is transcribed now, before its
-                                    # sub-chunks are sampled: the sub-chunks whose slice of
-                                    # the take holds no word lose the dialogue, so H3 is
-                                    # not told to speak where the audio is silent.
-                                    silent_prompts = _silent_subchunk_prompts(chunk, recognized, chunk_prompt)
-                                    _publish_subchunk_prompts(preview_execution, preview_chunk_ranges[index], index, silent_prompts, chunk, recognized)
-                                    if silent_prompts:
-                                        comfy.model_management.unload_model_and_clones(clip.patcher)
-                                        encoded_silent = _encode_prompt(clip, next(iter(silent_prompts.values())), h3_images, positive, width, height, continuation, phase_references)
-                                        comfy.model_management.unload_model_and_clones(clip.patcher)
-                                        for number in silent_prompts:
-                                            phase_conditionings[number] = chunk_conditions(encoded_silent)
+                                    # Skip silent sub-chunk dialogue stripping and authored phase overrides when prompt-pre-production is off.
+                                    silent_prompts = _silent_subchunk_prompts(chunk, recognized, chunk_prompt) if prompt_pre_production else {}
+                                    phase_texts = _authored_phase_prompts(prompt_bundle, index + 1, chunk) if prompt_pre_production else {}
+                                    for number, text in (silent_prompts or {}).items():
+                                        phase_texts.setdefault(number, text)
+                                    _publish_subchunk_prompts(preview_execution, preview_chunk_ranges[index], index, silent_prompts, chunk, recognized, phase_texts, chunk_prompt)
+                                    if phase_texts:
+                                        for text, numbers in _phase_text_groups(phase_texts):
+                                            if text == str(chunk_prompt or "").strip():
+                                                continue
+                                            comfy.model_management.unload_model_and_clones(clip.patcher)
+                                            encoded_phase = _encode_prompt(clip, text, h3_images, positive, width, height, continuation, phase_references)
+                                            comfy.model_management.unload_model_and_clones(clip.patcher)
+                                            for number in numbers:
+                                                phase_conditionings[number] = chunk_conditions(encoded_phase)
                                         logging.info(
                                             "HR Endless Sampler chunk %d/%d has no speech in sub-chunk(s) %s, so their prompts drop the dialogue.",
                                             index + 1,
@@ -9163,8 +9703,8 @@ class HREndlessSampler(SamplerCustomAdvanced):
                                 previous_teacher = teacher_audio_latents.get(audio_index - 1)
                                 comfy.model_management.unload_model_and_clones(guider.model_patcher)
                                 waveform, sample_rate = taomate_backend.decode_audio_preview_segment(audio_vae, audio_latent, previous_teacher, chunk["context_audio_t"], AUDIO_LATENT_FPS)
-                                recognized = audio_transcriber.transcribe(waveform, sample_rate)
                                 requested = audio_requested_prompts[audio_index]
+                                recognized = _transcribe_teacher_take(audio_transcriber, requested, waveform, sample_rate)
                                 if _teacher_take_matches_dialogue(_preview_subtitle(requested), recognized["text"]):
                                     retry_video_items = None
                                     return None
@@ -9172,14 +9712,21 @@ class HREndlessSampler(SamplerCustomAdvanced):
                                     logging.warning("Teacher audio transcript is uncertain; skipping prompt retry")
                                     retry_video_items = None
                                     return None
-                                logging.warning("TaoMate audio teacher %d/%d dialogue mismatch; retrying once with the failed phrase(s) on their own and a faster delivery: expected=%r, heard=%r", audio_index + 1, len(active_plan), _preview_subtitle(requested), recognized["text"])
+                                range_item = preview_chunk_ranges[audio_index]
+                                granted = _audio_teacher_retries_used(range_item)
+                                if granted >= TAOMATE_AUDIO_TAKE_RETRIES:
+                                    logging.warning("TaoMate audio teacher %d/%d still differs from its dialogue after %d retries; accepting the last take", audio_index + 1, len(active_plan), granted)
+                                    retry_video_items = None
+                                    return None
+                                logging.warning("TaoMate audio teacher %d/%d dialogue mismatch; retry %d of %d with the failed phrase(s) on their own, one phrase wider each time, and a faster delivery: expected=%r, heard=%r", audio_index + 1, len(active_plan), granted + 1, TAOMATE_AUDIO_TAKE_RETRIES, _preview_subtitle(requested), recognized["text"])
                                 # Words stay exactly as they are; only the phrases the
                                 # transcript says this take failed are asked for on
                                 # their own, so the ones it spoke correctly keep the
                                 # prompt's grouping, and the delivery changes, because
                                 # the take lost or garbled them rather than being
-                                # written wrong.
-                                retry_prompt = _dialogue_retry_prompt(requested, recognized)
+                                # written wrong. Every retry re-groups the prompt the
+                                # owner wrote and moves that seam one phrase deeper.
+                                retry_prompt = _dialogue_retry_prompt(_audio_teacher_original_prompt(range_item), recognized, granted + 1)
                                 logging.info("TaoMate audio teacher %d/%d asks H3 to speak much faster than before instead of re-cutting its dialogue.", audio_index + 1, len(active_plan))
                                 audio_retried_chunks.add(audio_index)
                                 audio_requested_prompts[audio_index] = retry_prompt
@@ -9187,7 +9734,6 @@ class HREndlessSampler(SamplerCustomAdvanced):
                                 debug_prompt = _debug_chunk_prompt(index, chunk, content_start, retry_prompt, gemma_report)
                                 attempts = _remember_audio_teacher_attempt(preview_chunk_ranges[audio_index], retry_prompt, recognized["text"])
                                 preview_chunk_ranges[audio_index]["audio_teacher_prompt"] = retry_prompt.strip()
-                                preview_chunk_ranges[audio_index]["h3_prompt"] = retry_prompt.strip()
                                 if preview_execution is not None:
                                     preview_execution.set_audio_retry(audio_index)
                                     preview_execution.set_audio_prompt(audio_index, retry_prompt.strip(), _preview_subtitle(retry_prompt), attempts, preview_chunk_ranges[audio_index]["audio_teacher_attempt_transcripts"])
@@ -9223,7 +9769,7 @@ class HREndlessSampler(SamplerCustomAdvanced):
                                 if preview_execution is not None:
                                     completed_phases = sum(1 for phase in chunk["phases"] if phase["frame_end"] - taomate_backend.frames(chunk["video_start"]) <= completed_frames)
                                     preview_execution.set_subchunk_progress(index, completed_frames, completed_phases)
-                            sampled, denoised = taomate_backend.execute_chunk(super().execute, _FixedNoise, chunk_seed, chunk_noise, guider, sigmas, chunk_latent, chunk, on_subchunk=subchunk_complete, sampler=sampler, on_subchunk_start=subchunk_start, on_status=(lambda message: preview_execution.set_phase(message, chunk=index)) if preview_execution is not None else None, debug_timing=debug, on_audio_teacher=publish_chunk_teacher_audio if audio_vae is not None and not audio_first_enabled else None, on_audio_progress=(lambda step, steps: preview_execution.set_phase("TaoMate: audio teacher %d/%d · step %d/%d" % (index + 1, len(active_plan), step, steps), chunk=index, audio_step_ms=taomate_backend.audio_teacher.average_step_ms)) if preview_execution is not None and not audio_first_enabled else None, audio_conditioning=per_chunk_audio_conditioning, on_audio_candidate=retry_chunk_teacher_audio if TOGGLE_TAOMATE_DIVERGENCY_AUDIO_TRANSCRIPT_RETRY and audio_vae is not None and not audio_first_enabled else None, phase_conditionings=phase_conditionings or None)
+                            sampled, denoised = taomate_backend.execute_chunk(super().execute, _FixedNoise, chunk_seed, chunk_noise, guider, sigmas, chunk_latent, chunk, on_subchunk=subchunk_complete, sampler=sampler, on_subchunk_start=subchunk_start, on_status=(lambda message: preview_execution.set_phase(message, chunk=index)) if preview_execution is not None else None, debug_timing=debug, on_audio_teacher=publish_chunk_teacher_audio if audio_teacher_enabled and audio_vae is not None and not audio_first_enabled else None, on_audio_progress=(lambda step, steps: preview_execution.set_phase("TaoMate: audio teacher %d/%d · step %d/%d" % (index + 1, len(active_plan), step, steps), chunk=index, audio_step_ms=taomate_backend.audio_teacher.average_step_ms)) if audio_teacher_enabled and preview_execution is not None and not audio_first_enabled else None, audio_conditioning=per_chunk_audio_conditioning, on_audio_candidate=retry_chunk_teacher_audio if prompt_pre_production and audio_teacher_enabled and TOGGLE_TAOMATE_DIVERGENCY_AUDIO_TRANSCRIPT_RETRY and audio_vae is not None and not audio_first_enabled else None, phase_conditionings=phase_conditionings or None)
                         else:
                             sampled, denoised = super().execute(
                                 _FixedNoise(chunk_seed, chunk_noise), guider, sampler, sigmas, chunk_latent

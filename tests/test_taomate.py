@@ -1,6 +1,7 @@
 """CPU checks for the ComfyUI adapter and unmodified upstream streaming core."""
 
 import importlib
+import itertools
 import os
 import pathlib
 import sys
@@ -164,11 +165,14 @@ class TaoMateTest(unittest.TestCase):
         published = []
         chunks = [{"audio_start": 0, "audio_end": 2, "context_audio_t": 0}]
         noise = torch.tensor([[[[1.0, -2.0]]]])
+        # A callback that keeps asking is bounded: one original take plus the retry budget.
         result = state.prepare_audio_first(["first"], noise, torch.zeros((1, 24, 1, 2, 2)), chunks, None, 12, 3, on_audio_candidate=lambda *args: "corrected", on_chunk_complete=lambda index, audio, *args: published.append(audio))
-        self.assertEqual([call[0] for call in calls], ["first", "corrected"])
+        self.assertEqual([call[0] for call in calls], ["first"] + ["corrected"] * module.TAOMATE_AUDIO_TAKE_RETRIES)
         torch.testing.assert_close(calls[1][1], noise)
-        self.assertEqual(cache.history, ["corrected"])
-        torch.testing.assert_close(result, noise + 2)
+        # The rejected take never reaches the retained history, however many retries run.
+        self.assertNotIn("first", cache.history)
+        self.assertEqual(set(cache.history), {"corrected"})
+        torch.testing.assert_close(result, noise + 1 + module.TAOMATE_AUDIO_TAKE_RETRIES)
         self.assertEqual(len(published), 1)
 
     def test_teacher_audio_positions_ignore_later_prompt_length(self):
@@ -180,6 +184,51 @@ class TaoMateTest(unittest.TestCase):
         second_times = second["img_position_ids"][second["audio_pos"], 0]
         self.assertTrue(torch.equal(first_times, torch.tensor([7., 8., 9., 10., 11., 7., 8., 9., 10., 11.])))
         self.assertTrue(torch.equal(second_times, torch.tensor([12., 13., 14., 15., 12., 13., 14., 15.])))
+
+    @patch.object(module, "TOGGLE_TAOMATE_EQUAL_SUB_CHUNKS", False)
+    def test_shot_sized_chunks_keep_whole_sub_chunks_and_one_shot_each(self):
+        """A shot-sized seam is a sub-chunk edge, chosen to keep every shot's own share."""
+        state = module.TaoMateStreaming
+        video_t = 187
+        audio_t = round(state.frames(video_t) * module.h3.FRAME_RESCALE)
+        edges = [phase["video_end"] for phase in state.plan(video_t, audio_t, 39)]
+        shots = [(0, 68), (68, 149), (149, 215), (215, 259), (259, 359), (359, 414), (414, 634)]
+        requests = state.request_plan(video_t, audio_t, 124, 39, shots)
+        self.assertEqual(len(requests), len(shots), "every shot keeps its own chunk")
+        self.assertEqual(requests[0]["video_start"], 0, "the video's own start stays the first chunk's start")
+        self.assertEqual(requests[-1]["video_end"], video_t, "the last shot ends with the video")
+        for request in requests:
+            self.assertIn(request["video_end"], edges, "every seam is a sub-chunk edge")
+            # Whole sub-chunks: the cadence's own phase sizes, never a fragment.
+            self.assertLessEqual(max(phase["video_end"] - phase["video_start"] for phase in request["phases"]), 12)
+            self.assertLessEqual(min(phase["video_end"] - phase["video_start"] for phase in request["phases"]), 10)
+        # The case the owner hit: a 44-frame shot between a 66- and a 100-frame one came out at 17
+        # frames, because each of its two seams snapped outward on its own. Its chunk now keeps 51
+        # frames and the longer neighbours carry the difference.
+        kept = [state.frames(request["video_end"]) - (state.frames(requests[index - 1]["video_end"]) if index else 0) for index, request in enumerate(requests)]
+        self.assertGreaterEqual(kept[3], 34, "a short shot is not decimated by its neighbours' snapping")
+        # Two shots closer together than a sub-chunk still get one chunk each, never a shared seam.
+        crowded = state.request_plan(video_t, audio_t, 124, 39, [(0, 68), (68, 80), (80, 200), (200, 634)])
+        starts = [request["video_start"] for request in crowded]
+        self.assertEqual(starts, sorted(set(starts)), "seams stay strictly increasing")
+        self.assertEqual(len(crowded), 4)
+
+        # The seam set is the one that keeps every shot's own share: brute force every set of edges
+        # and compare the squared frame error with the set the plan chose.
+        wanted = [68, 12, 120, state.frames(video_t) - 200]
+
+        def error_of(seams):
+            """Squared frame error of one whole seam set, the score the seams are chosen by."""
+            cursor, total = 0, 0.0
+            for index, seam in enumerate(list(seams) + [video_t]):
+                total += (state.frames(seam) - state.frames(cursor) - wanted[index]) ** 2
+                cursor = seam
+            return total
+
+        chosen = [request["video_end"] for request in crowded[:-1]]
+        self.assertEqual(error_of(chosen), min(error_of(combo) for combo in itertools.combinations(edges[:-1], len(chosen))))
+        # No mark keeps the whole video as one chunk.
+        self.assertEqual(len(state.request_plan(video_t, audio_t, 124, 39, [(0, 634)])), 1)
 
     @patch.object(module, "TOGGLE_TAOMATE_EQUAL_SUB_CHUNKS", False)
     def test_chunk_frames_controls_groups_without_enlarging_phases(self):
@@ -842,6 +891,19 @@ class TaoMateTest(unittest.TestCase):
         self.assertEqual(state.video_shape, shapes[-1])
         self.assertTrue(torch.equal(output["samples"].unbind()[1], clean))
 
+    def test_a_teacher_that_never_ran_still_accepts_the_published_flag(self):
+        """A reused teacher pass skips inference, and the exactness write must still land.
+
+        The audio cache restores the milestones without running teacher inference, so the
+        receipt never gets its generate()-time fields. Recording the published-exactness
+        result must not assume the teacher ran.
+        """
+        teacher_module = importlib.import_module(os.path.basename(ROOT) + ".python.taomate_audio_teacher")
+        teacher = teacher_module.Base10AudioTeacher(SimpleNamespace(clone=lambda: None))
+        self.assertEqual(teacher.receipt, {})
+        teacher.receipt["published_clean_audio_exact_match"] = True
+        self.assertTrue(teacher.receipt["published_clean_audio_exact_match"])
+
     def test_published_audio_must_equal_teacher(self):
         """Reject altered published audio rather than reporting a false match."""
         state = module.TaoMateStreaming()
@@ -1039,7 +1101,59 @@ class TaoMateTest(unittest.TestCase):
         self.assertIn('io.String.Input("kv_remember", default="1,-2,-1"', source)
         self.assertIn('default="turboquant4"', source)
         self.assertIn('kv_remember="1,-2,-1"', source)
-        self.assertIn("TaoMateStreaming(kv_cache_compression=kv_cache_compression, kv_remember=kv_remember)", source)
+        self.assertIn("TaoMateStreaming(kv_cache_compression=kv_cache_compression, kv_remember=kv_remember, audio_teacher=audio_teacher_enabled)", source)
+
+
+    def test_attention_backend_pin_is_opt_in_and_reported(self):
+        """Auto leaves PyTorch alone; any other value pins H3's attention calls only."""
+        module.set_attention_backend("auto")
+        self.assertIn("auto, PyTorch chooses per call", module.attention_backend_report())
+        with module._attention_kernel_context():
+            pass
+        for label in module.TAOMATE_ATTENTION_BACKENDS:
+            self.assertEqual(module.set_attention_backend(label), label)
+            self.assertIn("pinned to %s for H3 calls only" % label, module.attention_backend_report())
+            with module._attention_kernel_context():
+                pass
+        self.assertEqual(module.set_attention_backend(None), "auto")
+        with self.assertRaises(ValueError):
+            module.set_attention_backend("nonsense")
+        module.set_attention_backend("auto")
+
+
+    def test_shot_sized_requests_follow_the_prompts_shot_starts(self):
+        """chunk_type "shot size": the prompt's marks are the seams, and a mark-less prompt is one chunk."""
+        plan = module.TaoMateStreaming.request_plan
+        total_tokens = 427
+        total_frames = module.TaoMateStreaming.frames(total_tokens)
+        audio_t = round(total_frames * module.h3.FRAME_RESCALE)
+
+        # No shot marks at all: the whole video is one chunk.
+        single = plan(total_tokens, audio_t, 124, 39, [])
+        self.assertEqual(len(single), 1)
+        self.assertEqual((single[0]["frame_start"], single[0]["frame_end"]), (0, total_frames))
+
+        # Three shots: three chunks, each seam on one of the plan's own sub-chunk edges, so no chunk
+        # is ever cut through a sub-chunk, and each chunk keeps its own shot's share of the video.
+        edges = [phase["video_end"] for phase in module.TaoMateStreaming.plan(total_tokens, audio_t, 39)]
+        shots = [(0, 0), (500, 0), (900, 0)]
+        three = plan(total_tokens, audio_t, 124, 39, shots)
+        self.assertEqual(len(three), 3)
+        self.assertEqual([(item["frame_start"], item["frame_end"]) for item in three], [(0, 515), (510, 906), (901, total_frames)])
+        for request in three[:-1]:
+            self.assertIn(request["video_end"], edges)
+
+        # A short shot is not merged: it stays the chunk the owner asked for, and the seam it shares
+        # with its neighbour is placed so the short shot keeps as much of its own share as the
+        # sub-chunk grid allows.
+        tiny = plan(total_tokens, audio_t, 124, 39, [(0, 0), (500, 0), (512, 0), (900, 0)])
+        self.assertEqual(len(tiny), 4)
+        self.assertEqual((tiny[1]["frame_start"], tiny[1]["frame_end"]), (476, 515))
+        self.assertTrue(all(item["video_end"] in edges for item in tiny))
+
+        # Without shot_frames the chunk size decides, exactly as before.
+        self.assertEqual(len(plan(total_tokens, audio_t, 124, 39)), 13)
+        self.assertEqual(len(plan(total_tokens, audio_t, 124, 39, None)), 13)
 
 
 if __name__ == "__main__":

@@ -33,7 +33,9 @@ class Base10AudioTeacher:
         self.branch = None
         self.model = None
         self.options = None
-        self.receipt = None
+        # Teacher inference is skipped when a render reuses cached teacher audio, but the
+        # adapter records its published-exactness result here either way, so this stays a mapping.
+        self.receipt = {}
         self.audio_anchor = None
         # Set by the caller to receive each chunk's stored rows before commit
         # consumes them, so one pass can keep a per-chunk KV record on disk.

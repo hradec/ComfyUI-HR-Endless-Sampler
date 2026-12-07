@@ -39,6 +39,7 @@ import torch
 from aiohttp import web
 
 import folder_paths
+from comfy.cli_args import args
 from comfy_api.latest import InputImpl, Types, io
 
 try:
@@ -684,9 +685,32 @@ def _extract_vhs_files(result) -> list[Path]:
     return [Path(item) for item in files if isinstance(item, str)]
 
 
+def _workflow_container_metadata(node_class) -> dict:
+    """Return ComfyUI's standard prompt/workflow container tags.
+
+    Core SaveVideo embeds ``extra_pnginfo`` (which carries the saved workflow)
+    plus the executed prompt graph as top-level container tags; the frontend
+    reads those tags back when a video is dragged onto the canvas. Mirror that
+    exactly, including the --disable-metadata switch, so HR Endless Sampler
+    renders restore their workflow the same way.
+    """
+    if args.disable_metadata:
+        return {}
+    # Read hidden inputs without making direct/unit execution fail.
+    hidden = getattr(node_class, "hidden", None)
+    metadata = {}
+    extra_pnginfo = getattr(hidden, "extra_pnginfo", None)
+    if extra_pnginfo is not None:
+        metadata.update(extra_pnginfo)
+    prompt = getattr(hidden, "prompt", None)
+    if prompt is not None:
+        metadata["prompt"] = prompt
+    return metadata
+
+
 def _save_vhs_video(images: torch.Tensor, filename_prefix: str, format_name: str, fps: float,
                     pixel_format: str, crf: int, timeline: dict, *, audio=None,
-                    save_output: bool = True) -> Path:
+                    save_output: bool = True, extra_metadata: dict | None = None) -> Path:
     module = _vhs_nodes()
     kwargs = {"crf": int(crf)}
     if pixel_format != "auto":
@@ -699,7 +723,9 @@ def _save_vhs_video(images: torch.Tensor, filename_prefix: str, format_name: str
         format=format_name,
         pingpong=False,
         save_output=save_output,
-        extra_pnginfo={TIMELINE_TAG: timeline},
+        # VHS writes every extra_pnginfo entry as a container tag; merge the
+        # standard workflow/prompt tags in beside our own timeline tag.
+        extra_pnginfo={TIMELINE_TAG: timeline, **(extra_metadata or {})},
         audio=audio,
         **kwargs,
     )
@@ -711,7 +737,7 @@ def _save_vhs_video(images: torch.Tensor, filename_prefix: str, format_name: str
 
 def _save_native_h264(images: torch.Tensor, filename_prefix: str, fps: float,
                       pixel_format: str, crf: int, timeline: dict, *, audio=None,
-                      save_output: bool = True) -> Path:
+                      save_output: bool = True, extra_metadata: dict | None = None) -> Path:
     """Save H.264 MP4 through ComfyUI's native VideoFromComponents API."""
     destination_root = folder_paths.get_output_directory() if save_output else folder_paths.get_temp_directory()
     full_output_folder, filename, counter, _subfolder, _resolved_prefix = folder_paths.get_save_image_path(
@@ -734,7 +760,9 @@ def _save_native_h264(images: torch.Tensor, filename_prefix: str, fps: float,
         str(output_path),
         format=Types.VideoContainer.MP4,
         codec=Types.VideoCodec.H264,
-        metadata={TIMELINE_TAG: timeline},
+        # Same tags as core SaveVideo (prompt/workflow) plus the timeline, so a
+        # downloaded file restores its workflow on drag-drop.
+        metadata={TIMELINE_TAG: timeline, **(extra_metadata or {})},
         crf=float(crf),
     )
     return output_path
@@ -1181,9 +1209,12 @@ def _decode_audio_file(path: Path) -> dict:
     return {"waveform": waveform, "sample_rate": sample_rate}
 
 
-def _make_proxy(images: torch.Tensor, fps: float, timeline: dict, *, audio=None) -> Path:
+def _make_proxy(images: torch.Tensor, fps: float, timeline: dict, *, audio=None,
+                extra_metadata: dict | None = None) -> Path:
     # A browser cannot display EXR directly. A temp H.264 proxy is only for the
     # node's player; the requested EXR sequence remains the untouched master.
+    # The proxy is also what the player's Download button serves for an EXR
+    # save, so it carries the standard workflow/prompt tags too.
     return _save_native_h264(
         images,
         "hr_endless_sampler_preview/finished_video",
@@ -1193,6 +1224,7 @@ def _make_proxy(images: torch.Tensor, fps: float, timeline: dict, *, audio=None)
         timeline,
         audio=audio,
         save_output=False,
+        extra_metadata=extra_metadata,
     )
 
 
@@ -1252,7 +1284,8 @@ class HREndlessSamplerSaveVideo(io.ComfyNode):
                 io.String.Output(display_name="filename"),
                 io.Float.Output(display_name="fps"),
             ],
-            hidden=[io.Hidden.unique_id],
+            # prompt + extra_pnginfo feed the standard workflow metadata tags.
+            hidden=[io.Hidden.unique_id, io.Hidden.prompt, io.Hidden.extra_pnginfo],
             is_output_node=True,
         )
 
@@ -1298,6 +1331,10 @@ class HREndlessSamplerSaveVideo(io.ComfyNode):
         if resolved_fps <= 0:
             raise ValueError("fps must be greater than zero")
         normalized_timeline = normalize_timeline(timeline, fps=resolved_fps, total_frames=int(frames.shape[0]))
+        # Core SaveVideo's prompt/workflow container tags: what lets the saved
+        # file (or the EXR proxy the player downloads) restore this workflow
+        # when dragged back onto the canvas.
+        workflow_metadata = _workflow_container_metadata(cls)
         if format == "video/exr":
             exr_format = pixel_format if pixel_format in {"half", "float"} else "float"
             primary_path, frame_paths, _subfolder = _save_exr_sequence(
@@ -1320,7 +1357,7 @@ class HREndlessSamplerSaveVideo(io.ComfyNode):
             )
             # Browser H.264 previews require display-range pixels. The EXR
             # sequence above already received the untouched float master.
-            proxy_path = _make_proxy(frames.clamp(0.0, 1.0), resolved_fps, normalized_timeline, audio=audio)
+            proxy_path = _make_proxy(frames.clamp(0.0, 1.0), resolved_fps, normalized_timeline, audio=audio, extra_metadata=workflow_metadata)
             media_url = _view_url(proxy_path)
             media_kind = "exr_sequence"
         elif format == "video/h264-mp4":
@@ -1332,6 +1369,7 @@ class HREndlessSamplerSaveVideo(io.ComfyNode):
                 int(crf),
                 normalized_timeline,
                 audio=audio,
+                extra_metadata=workflow_metadata,
             )
             sidecar = _write_sidecar(primary_path, normalized_timeline, {"kind": "video", "filename": primary_path.name})
             media_url = _view_url(primary_path)
@@ -1346,6 +1384,7 @@ class HREndlessSamplerSaveVideo(io.ComfyNode):
                 int(crf),
                 normalized_timeline,
                 audio=audio,
+                extra_metadata=workflow_metadata,
             )
             sidecar = _write_sidecar(primary_path, normalized_timeline, {"kind": "video", "filename": primary_path.name})
             media_url = _view_url(primary_path)
@@ -1395,7 +1434,8 @@ class HREndlessSamplerVideoCompare(io.ComfyNode):
                                tooltip="Playback and temporary proxy frame rate."),
             ],
             outputs=[],
-            hidden=[io.Hidden.unique_id],
+            # prompt + extra_pnginfo feed the standard workflow metadata tags.
+            hidden=[io.Hidden.unique_id, io.Hidden.prompt, io.Hidden.extra_pnginfo],
             is_output_node=True,
         )
 
@@ -1411,8 +1451,11 @@ class HREndlessSamplerVideoCompare(io.ComfyNode):
             raise ValueError("fps must be greater than zero")
         left_timeline = normalize_timeline(timeline1, fps=resolved_fps, total_frames=int(left.shape[0]))
         right_timeline = normalize_timeline(timeline2, fps=resolved_fps, total_frames=int(right.shape[0]))
-        left_path = _save_native_h264(left, "hr_endless_sampler_preview/video_compare_left", resolved_fps, "yuv420p", 19, left_timeline, save_output=False)
-        right_path = _save_native_h264(right, "hr_endless_sampler_preview/video_compare_right", resolved_fps, "yuv420p", 19, right_timeline, save_output=False)
+        # Either downloaded proxy carries the standard prompt/workflow tags, so
+        # a comparison download restores the workflow like core SaveVideo.
+        workflow_metadata = _workflow_container_metadata(cls)
+        left_path = _save_native_h264(left, "hr_endless_sampler_preview/video_compare_left", resolved_fps, "yuv420p", 19, left_timeline, save_output=False, extra_metadata=workflow_metadata)
+        right_path = _save_native_h264(right, "hr_endless_sampler_preview/video_compare_right", resolved_fps, "yuv420p", 19, right_timeline, save_output=False, extra_metadata=workflow_metadata)
         left_url = _view_url(left_path)
         right_url = _view_url(right_path)
         if left_url is None or right_url is None:

@@ -1,4 +1,5 @@
 from .nodes import HREndlessSampler
+from .python.layer_major_h3 import HREndlessChunkPerLayerPatch
 from .python.selective_lora import HREndlessSamplerSelectiveLora
 from .python.preproduction import HREndlessGemmaPreProduction, HREndlessLegacyChunkPrompts, HREndlessLegacyPromptBake
 from .preview import HREndlessSamplerPreview
@@ -9,6 +10,7 @@ __version__ = "0.9.0"
 
 NODE_CLASS_MAPPINGS = {
     "HREndlessSamplerSelectiveLora": HREndlessSamplerSelectiveLora,
+    "HREndlessChunkPerLayerPatch": HREndlessChunkPerLayerPatch,
     "HREndlessLegacyChunkPrompts": HREndlessLegacyChunkPrompts,
     "HREndlessLegacyPromptBake": HREndlessLegacyPromptBake,
     "HREndlessGemmaPreProduction": HREndlessGemmaPreProduction,
@@ -21,6 +23,7 @@ NODE_CLASS_MAPPINGS = {
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "HREndlessSamplerSelectiveLora": "HR Endless Sampler Selective LoRA",
+    "HREndlessChunkPerLayerPatch": "HR Endless Chunk per Layer Patch",
     "HREndlessLegacyChunkPrompts": "HR Endless Pre-production — Legacy Chunk Prompts",
     "HREndlessGemmaPreProduction": "HR Endless Pre-production — Gemma 4",
     "HREndlessSampler": "HR Endless Sampler",

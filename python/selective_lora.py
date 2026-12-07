@@ -13,6 +13,35 @@ except ImportError:  # Loaded straight from its file path, as the tests do.
     from lora_analysis import classify_module
 
 
+# Upstream TaoMate adapters spell the pair `blocks.N.<module>.lora_a|lora_b` and omit the
+# `diffusion_model.` prefix that ComfyUI's key map is built from, so those files otherwise map
+# to no patch at all. Only these two families and this pair spelling are renamed; every other
+# adapter format keeps its own names. No alpha is synthesized: ComfyUI applies full scale when
+# none is stored, which is exactly alpha/rank for an adapter whose alpha equals its rank.
+_UPSTREAM_STEMS = ("blocks.", "token_refiner.")
+_UPSTREAM_ROLES = (("lora_a", "lora_A"), ("lora_b", "lora_B"))
+
+
+def _comfyui_name(key):
+    """Return one storage key in ComfyUI's diffusers naming, or unchanged when it is not an upstream pair."""
+    if not key.startswith(_UPSTREAM_STEMS):
+        return key
+    for upstream, diffusers in _UPSTREAM_ROLES:
+        for suffix in (".{0}.weight".format(upstream), ".{0}".format(upstream)):
+            if key.endswith(suffix):
+                stem = key[: -len(suffix)]
+                return "diffusion_model.{0}.{1}.weight".format(stem, diffusers)
+    return key
+
+
+def _comfyui_names(weights):
+    """Rename every upstream-style key in a loaded adapter and leave all other keys alone."""
+    renamed = {}
+    for key, value in weights.items():
+        renamed[_comfyui_name(key)] = value
+    return renamed
+
+
 class HREndlessSamplerSelectiveLora:
     """Apply independent strengths to H3 LoRA weight groups."""
 
@@ -48,9 +77,10 @@ class HREndlessSamplerSelectiveLora:
         if not any(strengths.values()):
             return (model,)
 
-        # Use the installed ComfyUI converter and model key map, including alpha/rank.
+        # Upstream-named adapters are renamed to the diffusers spelling ComfyUI generates, then
+        # handed to the installed converter and model key map, including alpha/rank.
         path = folder_paths.get_full_path_or_raise("loras", lora_name)
-        weights = comfy.utils.load_torch_file(path, safe_load=True)
+        weights = _comfyui_names(comfy.utils.load_torch_file(path, safe_load=True))
         key_map = comfy.lora.model_lora_keys_unet(model.model, {})
         patches = comfy.lora.load_lora(comfy.lora_convert.convert_lora(weights), key_map)
         if not patches:

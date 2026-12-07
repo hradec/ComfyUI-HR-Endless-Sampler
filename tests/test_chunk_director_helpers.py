@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import base64
+import ast
 import hashlib
 import io as pyio
 import importlib
 import inspect
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -44,23 +46,83 @@ class _FakeAudioVAE:
 
 
 class ChunkDirectorHelperTest(unittest.TestCase):
-    def test_manual_prompt_edits_preserve_old_and_new_cache_compatibility(self):
-        """Ignore editor text but still reject changed render geometry."""
+    def test_the_chunk_bundle_is_the_one_structure_every_consumer_reads(self):
+        """A chunk carries a video text, an audio text and one text per sub-chunk, all editable."""
+        module = importlib.import_module(PLUGIN_ROOT.name + ".python.chunk_prompts")
+        text = module.ChunkPromptBundle.from_chunks(
+            ["summary: One.\n\ndetailed_description: chunk one.", "summary: Two.\n\ndetailed_description: chunk two."],
+            ["summary: One.\n\ndetailed_description: chunk one, heard.", None],
+            [["phase one text", "phase two text"], []],
+        )
+        read = module.ChunkPromptBundle.parsed(text.formatted())
+        self.assertEqual(read.to_json(), text.to_json(), "the text form is the structure's own serialization")
+        self.assertEqual(read.video(1), "summary: One.\n\ndetailed_description: chunk one.")
+        self.assertEqual(read.audio(1), "summary: One.\n\ndetailed_description: chunk one, heard.")
+        # A chunk with no audio of its own has the chunk's text there, and no sub-chunks means one
+        # entry of the chunk's own length, which is what a render without sub-chunks reads.
+        self.assertEqual(read.audio(2), read.video(2))
+        self.assertEqual(read.subchunks(2), [])
+        self.assertEqual(read.subchunk(2, 1), read.video(2))
+        self.assertEqual(read.subchunk(1, 2), "phase two text")
+        # An empty sub-chunk box keeps its position, so one authored phase never slides onto another.
+        authored = module.ChunkPromptBundle.parsed(module.ChunkPromptBundle.from_chunks(["chunk one"], None, [["", "only the second"]]).formatted())
+        self.assertEqual(authored.subchunks(1), ["", "only the second"])
+        self.assertEqual(authored.subchunk(1, 1), "chunk one")
+
+    def test_the_teacher_audio_key_names_the_audio_text_a_chunk_is_sampled_with(self):
+        """An edit to one chunk's audio prompt has to rename the pass it belongs to."""
+        module = importlib.import_module(PLUGIN_ROOT.name + ".python.chunk_prompts")
+        ticks = [122, 141]
+        heard = module.ChunkPromptBundle.from_chunks(["chunk one", "chunk two"], ["no roar here", "and none here"], [[], []])
+        edited = module.ChunkPromptBundle.from_chunks(["chunk one", "chunk two"], ["no roar here", "still none"], [[], []])
+        untouched = module.ChunkPromptBundle.from_chunks(["chunk one", "chunk two"], ["no roar here", "and none here"], [[], []])
+        self.assertNotEqual(nodes._teacher_audio_key(heard.audio_texts(), ticks), nodes._teacher_audio_key(edited.audio_texts(), ticks), "an audio edit rebuilds that pass")
+        self.assertEqual(nodes._teacher_audio_key(heard.audio_texts(), ticks), nodes._teacher_audio_key(untouched.audio_texts(), ticks), "the same audio text is the same pass")
+        # The digest names the audio stage's own texts, so a stored pass cannot answer for another.
+        self.assertNotEqual(heard.digest(), edited.digest())
+        self.assertEqual(heard.digest(), untouched.digest())
+
+    def test_each_stage_publishes_its_own_prompt(self):
+        """The preview shows the audio text and the video text in their own fields, never swapped."""
+        node_id = "stage-prompt-publication-test"
+        with preview._PREVIEW_CACHE_LOCK:
+            preview._PREVIEW_CACHE.pop(node_id, None)
+        preview._cache_payload({"node_id": node_id, "execution": 1, "action": "reset", "chunk_ranges": [{"chunk": 1, "start": 0, "end": 3}]})
+        preview._cache_payload({"node_id": node_id, "execution": 1, "action": "chunk_metadata", "chunk": 0, "audio_teacher_prompt": "nothing roars in this take", "audio_teacher_prompt_planned": False})
+        preview._cache_payload({"node_id": node_id, "execution": 1, "action": "chunk_metadata", "chunk": 0, "h3_prompt": "the tiger roars as it lands", "h3_prompt_planned": False})
+        with preview._PREVIEW_CACHE_LOCK:
+            stored = preview._PREVIEW_CACHE[node_id]["reset"]["chunk_ranges"][0]
+        self.assertEqual(stored["audio_teacher_prompt"], "nothing roars in this take")
+        self.assertEqual(stored["h3_prompt"], "the tiger roars as it lands")
+        self.assertFalse(stored["audio_teacher_prompt_planned"])
+        self.assertFalse(stored["h3_prompt_planned"])
+        # Every audio-stage branch answers from a text this render owns: the owner's box, the text
+        # this render derived, or the one a director authored for this very chunk.
+        source = (PLUGIN_ROOT / "nodes.py").read_text(encoding="utf-8")
+        self.assertIn("chunk_audio_prompt = prompt_bundle.audio(index + 1)", source)
+        self.assertIn("chunk_audio_prompt = chunk_prompt", source)
+
+    def test_manual_prompt_edits_invalidate_a_cached_run(self):
+        """A render's prompts are part of what its cache means, so an edit cannot reuse the old run."""
         module = importlib.import_module(PLUGIN_ROOT.name + ".python.preproduction")
         before = module.LegacyChunkPrompts("old text").fingerprint()
         after = module.LegacyChunkPrompts("new text").fingerprint()
-        self.assertEqual(before, after)
-        wanted = {"chunk_frames": 124, "pre_production": after}
-        for provider in (before, dict(before, text="old cached text")):
+        self.assertNotEqual(before, after, "an edited prompt changes what the cache means")
+        self.assertEqual(before, module.LegacyChunkPrompts("old text").fingerprint(), "the same prompts are the same run")
+        root = Mock()
+        loaded, reason = None, None
+        for provider, expected in ((after, True), (before, False)):
             manifest = {"format": nodes.REPLAY_CACHE_FORMAT, "fingerprint": {"chunk_frames": 124, "pre_production": provider}}
-            root = Mock()
             root.__truediv__ = Mock(return_value=Mock(read_text=Mock(return_value=json.dumps(manifest))))
             with patch.object(nodes, "_replay_cache_root", return_value=root), patch.object(nodes, "_replay_load_tensor_file", return_value={"video": "saved"}):
                 cache = nodes._LastRunReplayCache()
-                loaded, reason = cache.load_if_compatible(wanted)
-                self.assertIsNone(reason)
+                loaded, reason = cache.load_if_compatible({"chunk_frames": 124, "pre_production": after})
+                self.assertIsNone(cache.load_if_compatible({"chunk_frames": 192, "pre_production": after})[0], "geometry still decides")
+            if expected:
+                self.assertIsNone(reason, "the run this render means is reused")
                 self.assertEqual(loaded["initial"]["video"], "saved")
-                self.assertIsNone(cache.load_if_compatible(dict(wanted, chunk_frames=192))[0])
+            else:
+                self.assertIsNotNone(reason, "a run rendered with other prompts is obsolete")
 
     def test_manual_chunk_prompts_round_trip_and_validation(self):
         """Separators are removed without rewriting authored H3 text."""
@@ -83,8 +145,23 @@ class ChunkDirectorHelperTest(unittest.TestCase):
         module = importlib.import_module(PLUGIN_ROOT.name + ".python.preproduction")
         import server
         prompt = "summary: My opening.\n\ndetailed_description: [Shot 1] The camera is a closeup. She smiles."
+        # The baker takes the sampler's own sources: a latent whose video grid spans 73 frames
+        # (22 tokens of the H3 temporal pattern, video and audio nested as the native node builds
+        # them) and a guider that recorded two references.
+        import comfy.nested_tensor
+        latent = {"samples": comfy.nested_tensor.NestedTensor((torch.zeros(1, 24, 22, 1, 1), torch.zeros(1, 32, 2, 122)))}
+        metadata = {"minimax_refs": [{"kind": "image"}, {"kind": "video"}]}
+        guider = SimpleNamespace(original_conds={"positive": [(torch.zeros(1), metadata)]})
+        self.assertEqual([ref["kind"] for ref in module.HREndlessLegacyPromptBake.reference_refs(guider)], ["image", "video"])
+        self.assertEqual(module.HREndlessLegacyPromptBake.reference_refs(SimpleNamespace(original_conds={})), ())
+        # A custom conditioner may record its conditioning differently, or put something else where
+        # the metadata goes; neither may cost the run, it simply carries no references.
+        odd_entries = SimpleNamespace(original_conds={"positive": [(torch.zeros(1), "not a dictionary")]})
+        self.assertEqual(module.HREndlessLegacyPromptBake.reference_refs(odd_entries), ())
+        odd_blocks = SimpleNamespace(original_conds={"positive": [{"minimax_refs": ["opaque", {"kind": "audio"}]}]})
+        self.assertEqual([ref["kind"] for ref in module.HREndlessLegacyPromptBake.reference_refs(odd_blocks)], ["audio"])
         with patch.object(server.PromptServer, "instance", Mock(), create=True) as instance:
-            module.HREndlessLegacyPromptBake.execute(73, "[]", prompt, 24, 39, 5, nodes.VIDEO_CONTINUATION_METHOD_MASKED_AV, "42", "request")
+            module.HREndlessLegacyPromptBake.execute(latent, guider, prompt, 24, 39, 5, nodes.VIDEO_CONTINUATION_METHOD_MASKED_AV, "chunk_frames", "42", "request")
         event, payload = instance.send_sync.call_args.args
         self.assertEqual(event, "hr_endless_legacy_prompts")
         self.assertEqual(payload["request_id"], "request")
@@ -92,10 +169,157 @@ class ChunkDirectorHelperTest(unittest.TestCase):
         plan = nodes._chunk_plan_without_overlap(nodes._video_steps(73), nodes._audio_steps(73), 39, 5)
         self.assertEqual(len(provider.prompts()), len(plan))
         self.assertIn("summary: My opening.", provider.get_chunk_prompt(1))
-        self.assertIn("keyframe completion", provider.get_chunk_prompt(2))
         self.assertNotIn("--8<--", provider.get_chunk_prompt(2))
+        # What the button sends must be what the render would encode, chunk for chunk: both build
+        # their texts from the same shared planner and the same summary helper, in the same order.
+        layout = nodes._chunk_prompt_layout(22, nodes._audio_steps(73), 24, 39, 5, nodes.VIDEO_CONTINUATION_METHOD_MASKED_AV, "chunk_frames", prompt, module.HREndlessLegacyPromptBake.reference_refs(guider))
+        # The continuation roles are written into the summary first, and the source's own global
+        # sections then take that section over, exactly as the render does it.
+        self.assertIn("keyframe completion", nodes._native_chunk_summary(layout, 1, prompt))
+        native = [nodes._preserve_global_prompt_sections(nodes._native_chunk_summary(layout, index, prompt), prompt) for index in range(len(layout["active_plan"]))]
+        # Read back through the provider on both sides: it trims the trailing space the helpers
+        # leave, and nothing else.
+        self.assertEqual(provider.prompts(), module.LegacyChunkPrompts(module.LegacyChunkPrompts.format(native)).prompts())
+        # And the baker must not carry a second copy of the planning to drift away from it.
+        with open(module.__file__, "r") as handle:
+            baker = handle.read()
+        for reimplementation in ("_chunk_plan(", "_chunk_plan_without_overlap(", "_planned_chunk_prompts(", "_chunk_summary_prompt("):
+            self.assertNotIn(reimplementation, baker)
         self.assertEqual(module.HREndlessLegacyChunkPrompts.define_schema().node_id, "HREndlessLegacyChunkPrompts")
+        # The provider also hands its text out, verbatim, so a workflow can read the prompts it holds.
+        schema = module.HREndlessLegacyChunkPrompts.define_schema()
+        self.assertEqual([output.display_name for output in schema.outputs], ["pre_production", "prompt"])
+        self.assertEqual(schema.outputs[1].io_type, "STRING")
+        held = "--8<--[ Chunk 1 ]--8<--------8<---------8<--------\nsummary: My opening."
+        provider, text_out = module.HREndlessLegacyChunkPrompts.execute(held).result
+        self.assertEqual(text_out, held)
+        self.assertEqual(provider.prompts(), ["summary: My opening."])
         self.assertTrue(module.HREndlessLegacyPromptBake.define_schema().is_output_node)
+        # The labels the continuation prompts carry come from those references, so a missing
+        # conditioner read would quietly cost every placeholder its number.
+        for kinds, expected in ((["image", "video"], ["<Video 2>", "<Picture 2>"]),):
+            metadata = {"minimax_refs": [{"kind": kind} for kind in kinds]}
+            guider = SimpleNamespace(original_conds={"positive": [(torch.zeros(1), metadata)]})
+            layout = nodes._chunk_prompt_layout(22, nodes._audio_steps(73), 24, 39, 5, nodes.VIDEO_CONTINUATION_METHOD_VIDEO1, "chunk_frames", prompt, module.HREndlessLegacyPromptBake.reference_refs(guider))
+            summary = nodes._native_chunk_summary(layout, 1, prompt)
+            for label in expected:
+                self.assertIn(label, summary)
+            with patch.object(server.PromptServer, "instance", Mock(), create=True) as instance:
+                module.HREndlessLegacyPromptBake.execute(latent, guider, prompt, 24, 39, 5, nodes.VIDEO_CONTINUATION_METHOD_VIDEO1, "chunk_frames", "42", "request")
+            # Whatever the provider carries is what the render builds, labels and all, and every
+            # sub-chunk opens on its own chunk's text so there is something to edit.
+            sent = instance.send_sync.call_args.args[1]
+            render_texts = [nodes._preserve_global_prompt_sections(nodes._native_chunk_summary(layout, index, prompt), prompt) for index in range(len(layout["active_plan"]))]
+            copies = [{number: text for number in range(1, len(chunk.get("phases") or (chunk,)) + 1)} for chunk, text in zip(layout["active_plan"], render_texts)]
+            # A TaoMate layout is asked twice per chunk, so each chunk opens on a copy of its own text
+            # for the audio stage; without one there is no audio section to write.
+            audio = list(render_texts) if layout["use_taomate"] else None
+            self.assertEqual(sent["text"], module.LegacyChunkPrompts.format(render_texts, copies, audio))
+            self.assertEqual(module.LegacyChunkPrompts(sent["text"]).get_chunk_prompt(1, prompt_stage="audio"), render_texts[0].strip())
+            self.assertEqual(sent["text"].count("audio ]"), len(render_texts) if layout["use_taomate"] else 0)
+            structure = json.loads(sent["structure"])
+            self.assertEqual(structure["taomate"], bool(layout["use_taomate"]))
+            self.assertEqual(len(structure["phases"]), len(layout["active_plan"]))
+        # A TaoMate layout is the one that asks a chunk twice, so it is the one whose audio sections
+        # the button fills: one per chunk, opening on that chunk's own text.
+        with patch.object(server.PromptServer, "instance", Mock(), create=True) as instance:
+            module.HREndlessLegacyPromptBake.execute(latent, guider, prompt, 24, 124, 22, nodes.VIDEO_CONTINUATION_METHOD_TAOMATE, "chunk_frames", "42", "request")
+        tapped = instance.send_sync.call_args.args[1]["text"]
+        tao_provider = module.LegacyChunkPrompts(tapped)
+        self.assertEqual(tapped.count("audio ]"), len(tao_provider.prompts()))
+        self.assertEqual(tao_provider.get_chunk_prompt(1, prompt_stage="audio"), tao_provider.get_chunk_prompt(1, prompt_stage="video"))
+        # The audio section must not swallow the sub-chunk sections that follow it: a chunk keeps
+        # both, and its audio prompt is one copy of its own text, not the sub-chunks run together.
+        tao_bundle = tao_provider.bundle()
+        self.assertTrue(any(any(tao_bundle.subchunks(number)) for number in range(1, tao_bundle.chunk_count() + 1)), "the sub-chunks survived the audio section")
+        self.assertEqual(tao_bundle.audio(1).count("detailed_description"), 1, "one copy of the chunk text, not the sub-chunks run together")
+        # The editor text is the bundle's text form and nothing else: reading it back gives the
+        # same structure, so the node and the render cannot disagree about what was written.
+        self.assertEqual(module.LegacyChunkPrompts(tao_bundle.formatted()).bundle().to_json(), tao_bundle.to_json())
+
+        # The Video1 method cannot work without references at all, and says so the way the render does.
+        bare = SimpleNamespace(original_conds={"positive": [(torch.zeros(1), {"minimax_refs": []})]})
+        with self.assertRaisesRegex(ValueError, "requires positive conditioning"):
+            nodes._chunk_prompt_layout(22, nodes._audio_steps(73), 24, 39, 5, nodes.VIDEO_CONTINUATION_METHOD_VIDEO1, "chunk_frames", prompt, module.HREndlessLegacyPromptBake.reference_refs(bare))
+
+    def test_a_legacy_node_taps_the_director_wired_into_it(self):
+        """An empty legacy node hands the render to its own pre-production input and keeps the prompts."""
+        module = importlib.import_module(PLUGIN_ROOT.name + ".python.preproduction")
+        nodes = importlib.import_module(PLUGIN_ROOT.name + ".nodes")
+        schema = module.HREndlessLegacyChunkPrompts.define_schema()
+        self.assertIn("pre_production", [entry.id for entry in schema.inputs])
+        from comfy_api.latest import io as comfy_io
+        self.assertIn(comfy_io.Hidden.unique_id, schema.hidden)
+        chained = module.GemmaPreProduction(cache_gemma_preproduction=True)
+        provider, _text = module.HREndlessLegacyChunkPrompts.execute("", chained, "77").result
+        self.assertIs(provider.provider, chained, "the provider travels with the node")
+        self.assertEqual(provider.node_id, "77")
+        self.assertEqual(provider.text, "")
+        # Which director a run uses, and which node is written back to: the rule in one place.
+        empty_tap = module.LegacyChunkPrompts("", chained, "77")
+        director, written_to = nodes._tapped_provider(empty_tap)
+        self.assertIs(director, chained)
+        self.assertIs(written_to, empty_tap)
+        held = module.LegacyChunkPrompts("chunk one", chained, "77")
+        self.assertIs(nodes._tapped_provider(held)[0], held, "a filled editor is its own director")
+        self.assertIsNone(nodes._tapped_provider(held)[1])
+        self.assertIs(nodes._tapped_provider(module.LegacyChunkPrompts("", None, "77"))[0].text, "")
+        plain = module.GemmaPreProduction()
+        self.assertIs(nodes._tapped_provider(plain)[0], plain, "a director wired straight to the sampler is untouched")
+        self.assertIsNone(nodes._tapped_provider(plain)[1])
+        # The prompts a render used, assembled into the editor's own format, sub-chunks and all.
+        written = nodes._tapped_prompt_text({1: "chunk one", 2: "chunk two"}, {2: {1: "chunk two, phase one"}})
+        self.assertEqual(written, module.LegacyChunkPrompts.format(["chunk one", "chunk two"], [{}, {1: "chunk two, phase one"}]))
+        self.assertEqual(module.LegacyChunkPrompts(written).prompts(), ["chunk one", "chunk two"])
+        self.assertEqual(module.LegacyChunkPrompts(written).phase_prompts(2), {1: "chunk two, phase one"})
+        self.assertEqual(nodes._tapped_prompt_text({}, {}), "")
+        # And it is addressed at the node and carries no request id, because it is not an answer
+        # to the button.
+        import server
+        with patch.object(server.PromptServer, "instance", Mock(), create=True) as instance:
+            nodes._write_back_tapped_prompts(SimpleNamespace(node_id="77"), {1: "chunk one"}, {})
+        event, payload = instance.send_sync.call_args.args
+        self.assertEqual(event, "hr_endless_legacy_prompts")
+        self.assertEqual(payload["node_id"], "77")
+        self.assertEqual(payload["request_id"], "")
+        self.assertEqual(payload["text"], module.LegacyChunkPrompts.format(["chunk one"], [{}]))
+
+    def test_the_audio_stage_has_its_own_section(self):
+        """A chunk may carry the prompt its teacher-audio pass is asked with, beside its sub-chunks."""
+        module = importlib.import_module(PLUGIN_ROOT.name + ".python.preproduction")
+        text = module.LegacyChunkPrompts.format(["chunk one", "chunk two"], [{1: "phase one"}], ["", "spoken audio prompt"])
+        provider = module.LegacyChunkPrompts(text)
+        self.assertEqual(provider.prompts(), ["chunk one", "chunk two"])
+        self.assertEqual(provider.phase_prompts(1), {1: "phase one"})
+        # The audio stage reads its own text, and falls back to the chunk's when there is none.
+        self.assertEqual(provider.get_chunk_prompt(2, prompt_stage="audio"), "spoken audio prompt")
+        self.assertEqual(provider.get_chunk_prompt(1, prompt_stage="audio"), "chunk one")
+        self.assertEqual(provider.get_chunk_prompt(2, prompt_stage="video"), "chunk two")
+        # A section emptied by the editor is absent, so the chunk speaks for both stages again.
+        blank = module.LegacyChunkPrompts(module.LegacyChunkPrompts.format(["chunk one"], None, ["   "]))
+        self.assertEqual(blank.get_chunk_prompt(1, prompt_stage="audio"), "chunk one")
+        self.assertNotIn("audio", blank.text)
+
+    def test_subchunk_sections_parse_and_an_authored_phase_wins(self):
+        """A sub-chunk section is optional text, and the render prefers it over what it derives."""
+        module = importlib.import_module(PLUGIN_ROOT.name + ".python.preproduction")
+        nodes = importlib.import_module(PLUGIN_ROOT.name + ".nodes")
+        text = module.LegacyChunkPrompts.format(["chunk one", "chunk two"], [{1: "first phase rewritten"}, {}])
+        provider = module.LegacyChunkPrompts(text)
+        self.assertEqual(provider.prompts(), ["chunk one", "chunk two"])
+        self.assertEqual(provider.phase_prompts(1), {1: "first phase rewritten"})
+        self.assertEqual(provider.phase_prompts(2), {})
+        self.assertEqual(provider.get_chunk_prompt(2), "chunk two")
+        # A phase left empty by the editor is simply absent, so the render keeps its own handling.
+        blank = module.LegacyChunkPrompts(module.LegacyChunkPrompts.format(["chunk one"], [{1: "   "}]))
+        self.assertEqual(blank.phase_prompts(1), {})
+        # What the sampler will use for each phase, and how equal texts share one encode.
+        chunk = {"phases": [{"video_start": 0, "frame_end": 72}, {"video_start": 73, "frame_end": 145}]}
+        authored = nodes._authored_phase_prompts(provider.bundle(), 1, chunk)
+        self.assertEqual(authored, {1: "first phase rewritten"})
+        authored.update({2: "first phase rewritten"})
+        self.assertEqual(nodes._phase_text_groups(authored), [("first phase rewritten", [1, 2])])
+        self.assertEqual(nodes._authored_phase_prompts(None, 1, chunk), {})
 
     def test_visual_condition_noise_setting_on_both_branches_without_mutating_source(self):
         """Every chunk propagates the configured visual noise, including CFG negative."""
@@ -804,13 +1028,16 @@ class ChunkDirectorHelperTest(unittest.TestCase):
         """The first attempt speaks the prompt's own groups; a retry re-groups them."""
         self.assertIs(nodes.TOGGLE_SPLIT_DIALOGUE_PHRASES, True)
         source = (PLUGIN_ROOT / "nodes.py").read_text(encoding="utf-8")
-        # Two retry call sites: the audio teacher's candidate and the video pass, and
-        # each hands its own transcript to the re-grouping.
-        self.assertEqual(source.count("retry_prompt = _dialogue_retry_prompt(requested, recognized)"), 2)
+        # Two retry call sites: the audio teacher's candidate and the video pass. Each
+        # hands its own transcript to the re-grouping, regroups the owner's prompt, and
+        # names the stage so a further attempt moves the seam one phrase deeper.
+        self.assertEqual(source.count("retry_prompt = _dialogue_retry_prompt(_audio_teacher_original_prompt(range_item), recognized, granted + 1)"), 2)
+        self.assertEqual(source.count("granted = _audio_teacher_retries_used(range_item)"), 2)
+        self.assertIn("if granted >= TAOMATE_AUDIO_TAKE_RETRIES:", source)
         # The first attempt appends the prompt untouched: nothing re-groups it.
         self.assertIn("audio_requested_prompts.append(teacher_prompt)", source)
         self.assertNotIn("teacher_prompt = _split_dialogue_phrases(teacher_prompt)", source)
-        self.assertIn("rebuilt = _split_out_damaged_phrases(prompt, transcript) if TOGGLE_SPLIT_DIALOGUE_PHRASES else prompt", source)
+        self.assertIn("rebuilt = _split_out_damaged_phrases(prompt, transcript, stage) if TOGGLE_SPLIT_DIALOGUE_PHRASES else prompt", source)
         # The prompt's own multi-phrase group reaches the model byte-identical.
         prompt = "<Subject 1> (S1) says: <d>[English] one two. three four.</d>"
         plan = [{"frame_start": 0, "frame_end": 48, "output_trim_frames": 0}]
@@ -1488,7 +1715,8 @@ class ChunkDirectorHelperTest(unittest.TestCase):
         # The sub-chunk under the pointer owns the prompt text, so no key shows that
         # sub-chunk's detailed_description and Shift its whole prompt; Ctrl keeps the
         # teacher-audio attempts, and Ctrl+Shift clears the prompt text.
-        self.assertIn('const fullPrompt = String(subchunkBody?.prompt || range.h3_prompt || "").trim();', source)
+        self.assertIn('const fullPrompt = String(subchunkBody?.prompt || plannedVideoText || "").trim();', source)
+        self.assertIn('const plannedVideoText = Boolean(range.h3_prompt_planned) ? "" : String(range.h3_prompt || "").trim();', source)
         self.assertIn('const showAttempts = Boolean(event.ctrlKey || ctrlPromptVisible);', source)
         self.assertIn('const showFullPrompt = Boolean(!showAttempts && (event.shiftKey || shiftPromptVisible));', source)
         self.assertIn('const showNothing = Boolean((event.ctrlKey || ctrlPromptVisible) && (event.shiftKey || shiftPromptVisible));', source)
@@ -1499,8 +1727,10 @@ class ChunkDirectorHelperTest(unittest.TestCase):
         self.assertNotIn('"Chunk prompt (audio and video):"', source)
         # A single prompt needs no label: its sections carry their own headers, and only the
         # two prompts of a diverging teacher take keep their names.
-        self.assertIn('? [["Audio prompt:", teacherAudioPrompt], ["Video prompt:", fullPrompt]]', source)
-        self.assertIn('["Audio prompt:", teacherAudioPrompt], ["Video prompt:", fullPrompt]', source)
+        # Each stage text carries its own name, and says whether that stage has run yet.
+        self.assertIn('stageLabel("Audio prompt", audioPlanned), teacherAudioPrompt], [stageLabel("Video prompt", videoPlanned), fullPrompt]', source)
+        self.assertIn('const videoPlanned = Boolean(range.h3_prompt_planned);', source)
+        self.assertIn('const audioPlanned = Boolean(range.audio_teacher_prompt_planned);', source)
 
         node_id = "preview-audio-prompt-cache-test"
         with preview._PREVIEW_CACHE_LOCK:
@@ -1608,10 +1838,26 @@ class ChunkDirectorHelperTest(unittest.TestCase):
         self.assertNotIn("audio_teacher_attempts", plain)
         self.assertNotIn("audio_teacher_attempt_transcripts", plain)
 
+        # A take transcribed on its own publishes its hearing at once: a chunk accepted on
+        # the first take has no retry to carry it, and a retry's words arrive the same way.
+        listened = preview._PreviewExecution([wrapper], [{"chunk": 1, "start": 0, "end": 4}], [])
+        through = []
+        with patch.object(preview, "_send", side_effect=lambda payload: through.append(payload)):
+            listened.set_audio_attempt_transcripts(0, ["heard one", ""])
+            listened.set_audio_attempt_transcripts(0, [])
+        self.assertEqual(len(through), 1)
+        self.assertEqual(through[0]["audio_teacher_attempt_transcripts"], ["heard one", ""])
+        self.assertNotIn("audio_teacher_attempts", through[0])
+
         # The stored pass is what a refresh restores, so it carries the sequence.
         nodes_source = (PLUGIN_ROOT / "nodes.py").read_text(encoding="utf-8")
         self.assertIn('"attempts": [str(item) for item in (preview_chunk_ranges[audio_index].get("audio_teacher_attempts") or [])]', nodes_source)
         self.assertIn('"attempt_transcripts": [str(item or "") for item in (preview_chunk_ranges[audio_index].get("audio_teacher_attempt_transcripts") or [])]', nodes_source)
+        # Every take publishes its own hearing as soon as it is transcribed, and a chunk kept
+        # from the teacher-audio cache inherits its stored attempts and hearings.
+        self.assertIn('preview_execution.set_audio_attempt_transcripts(audio_index, heard)', nodes_source)
+        self.assertIn('stored_heard = [str(item or "").strip() for item in (stored.get("attempt_transcripts") or stored.get("retry_transcripts") or ())]', nodes_source)
+        self.assertIn('preview_chunk_ranges[audio_index]["audio_teacher_attempt_transcripts"] = stored_heard', nodes_source)
 
     def test_a_silent_sub_chunk_publishes_the_prompt_it_is_sampled_with(self):
         """Ctrl+Shift names the sub-chunk under the pointer, so its prompt must be known."""
@@ -1623,6 +1869,11 @@ class ChunkDirectorHelperTest(unittest.TestCase):
         nodes._publish_subchunk_prompts(None, range_item, 0, {3: " no dialogue here ", 1: "no dialogue here"}, {}, None)
         self.assertEqual(range_item["subchunk_silent_numbers"], [1, 3])
         self.assertEqual(range_item["subchunk_silent_prompt"], "no dialogue here")
+        # And what each sub-chunk is prompted with, whenever it departs from the chunk's own text:
+        # the editor's wording, or the dialogue-less text of a silent window. A phase that ends up
+        # with the chunk's text is left out, because the tooltip falls back to it anyway.
+        nodes._publish_subchunk_prompts(None, range_item, 0, None, {}, None, {1: "  written by hand  ", 2: "chunk text"}, "chunk text")
+        self.assertEqual(range_item["subchunk_prompts"], {"1": "written by hand"})
 
         # The teacher audio transcript is cut to each sub-chunk's own audio window. Audio
         # runs at AUDIO_LATENT_FPS (40) frames per second, so two phases of forty frames
@@ -1769,15 +2020,16 @@ class ChunkDirectorHelperTest(unittest.TestCase):
             "qwen_full_history",
             "prompt_preview_only",
         } & set(input_ids))
-        self.assertEqual(
-            input_ids[-4:],
-            [
-                "pre_production",
-                "debug",
-                "debug_stop_chunk",
-                "debug_start_chunk",
-            ],
-        )
+        # New widgets are appended at the bottom of the pile; the UI groups them, so the
+        # schema's own order only has to keep the retired experiments hidden and the debug
+        # trio where the owner expects it.
+        prompt_pre_production_input = next(item for item in schema.inputs if item.id == "prompt-pre-production")
+        self.assertFalse(prompt_pre_production_input.default)
+        taomate_audio_teacher_input = next(item for item in schema.inputs if item.id == "taomate_audio_teacher")
+        self.assertTrue(taomate_audio_teacher_input.default)
+        self.assertEqual(input_ids[-8:], ["pre_production", "debug", "debug_stop_chunk", "debug_start_chunk", "attention_backend", "chunk_type", "prompt-pre-production", "taomate_audio_teacher"])
+        # The panel is what puts it above chunk_frames; the schema only appends it.
+        self.assertIn('{ title: "Chunking", fields: ["fps", "chunk_type", "chunk_frames"], open: true }', (PLUGIN_ROOT / "web" / "endless_sampler_ui.js").read_text(encoding="utf-8"))
 
         execute_params = inspect.signature(nodes.HREndlessSampler.execute).parameters
         self.assertNotIn("video_continuation_enable", execute_params)
@@ -3480,6 +3732,362 @@ class ChunkDirectorHelperTest(unittest.TestCase):
         torch_line = report.index("  PyTorch VRAM high-water:")
         self.assertLess(peak_line, peak_time_line)
         self.assertLess(peak_time_line, torch_line)
+
+
+    def test_a_second_retry_moves_the_seam_one_phrase_deeper(self):
+        """Stage two puts the last two phrases together, stage one the last phrase alone."""
+        prompt = "<Subject 1> (S1) says: <d>[English] One two. Three four. Five six.</d>"
+        # The last phrase failed: stage 1 leaves it alone, stage 2 puts it with "Three four.".
+        last = {"text": "One two. Three four."}
+        self.assertIn("<d>[English] One two. Three four.</d> <d>[English] Five six.</d>", nodes._dialogue_retry_prompt(prompt, last, 1))
+        self.assertIn("<d>[English] One two.</d> <d>[English] Three four. Five six.</d>", nodes._dialogue_retry_prompt(prompt, last, 2))
+        # A garbled middle phrase: the same two stages, the same seam.
+        middle = {"text": "One two. Three... five six."}
+        self.assertIn("<d>[English] One two. Three four.</d> <d>[English] Five six.</d>", nodes._dialogue_retry_prompt(prompt, middle, 1))
+        self.assertIn("<d>[English] One two.</d> <d>[English] Three four. Five six.</d>", nodes._dialogue_retry_prompt(prompt, middle, 2))
+        # The first phrase failed: stage 1 isolates it, stage 2 keeps its neighbour with it.
+        first = {"text": "Two. Three four. Five six."}
+        self.assertIn("<d>[English] One two.</d> <d>[English] Three four. Five six.</d>", nodes._dialogue_retry_prompt(prompt, first, 1))
+        self.assertIn("<d>[English] One two. Three four.</d> <d>[English] Five six.</d>", nodes._dialogue_retry_prompt(prompt, first, 2))
+        # Whatever the stage, a group never becomes more than two groups and no word moves.
+        for stage in (1, 2, 3):
+            for transcript in (last, middle, first, {"text": "Something else."}):
+                retry = nodes._dialogue_retry_prompt(prompt, transcript, stage)
+                self.assertLessEqual(retry.count("<d>"), 2)
+                self.assertEqual(nodes._preview_subtitle(retry), nodes._preview_subtitle(prompt))
+
+    def test_every_retry_regroups_the_prompt_the_owner_wrote(self):
+        """The attempt bookkeeping names the owner's text, not a previous retry's output."""
+        range_item = {"h3_prompt": "owner prompt", "audio_teacher_prompt": "owner prompt"}
+        self.assertEqual(nodes._audio_teacher_retries_used(range_item), 0)
+        self.assertEqual(nodes._audio_teacher_original_prompt(range_item), "owner prompt")
+        # The rejected take is recorded first, then one entry per retry.
+        nodes._remember_audio_teacher_attempt(range_item, "retry one", "heard one")
+        self.assertEqual(nodes._audio_teacher_retries_used(range_item), 1)
+        self.assertEqual(nodes._audio_teacher_original_prompt(range_item), "owner prompt")
+        nodes._remember_audio_teacher_attempt(range_item, "retry two", "heard two")
+        self.assertEqual(nodes._audio_teacher_retries_used(range_item), 2)
+        self.assertEqual(nodes._audio_teacher_original_prompt(range_item), "owner prompt")
+
+
+    def test_the_attention_backend_widget_is_appended_and_kept_in_step(self):
+        """New widgets go at the end of the pile; the UI groups them, the code must agree."""
+        source = (PLUGIN_ROOT / "nodes.py").read_text(encoding="utf-8")
+        backend = source.index('io.Combo.Input("attention_backend"')
+        self.assertGreater(backend, source.index('io.Int.Input("debug_start_chunk"'))
+        self.assertLess(backend, source.index('outputs=['))
+        self.assertIn('options=list(ATTENTION_BACKEND_OPTIONS), default=ATTENTION_BACKEND_OPTIONS[0]', source)
+        self.assertIn('logging.info("%s.", attention_backend_report())', source)
+        self.assertIn("set_attention_backend(attention_backend)", source)
+        self.assertIn('attention_backend="auto",', source)
+        # The menu and the module that resolves it must name the same backends.
+        taomate = importlib.import_module(PLUGIN_ROOT.name + ".python.taomate")
+        labels = tuple(nodes.ATTENTION_BACKEND_OPTIONS)
+        self.assertEqual(labels[0], "auto")
+        self.assertEqual(labels[1:], tuple(taomate.TAOMATE_ATTENTION_BACKENDS))
+        self.assertEqual(len(set(labels)), len(labels))
+
+
+    def test_a_teacher_audio_prompt_gains_the_sources_sound_sections(self):
+        """The audio render needs the soundscape, the music and the non-diegetic audio."""
+        source = (
+            "subject_definitions:\n<Subject 1> is the character.\n\n"
+            "summary: something\n\n"
+            "overall_soundscape: Clear dry English speech in a quiet room.\n\n"
+            "non_diegetic_music: N/A\n\n"
+            "non_diegetic_audio: N/A\n"
+        )
+        stale = (
+            "subject_definitions:\n<Subject 1> is the character.\n\n"
+            "detailed_description: [Shot 1] She talks.\n"
+            "<Subject 1> (S1) says: <d>[English] Hello.</d>\n\n"
+            "overall_soundscape: florest sounds\n\n"
+            "non_diegetic_music: N/A"
+        )
+        fixed = nodes._preserve_audio_prompt_sections(stale, source, "Chunk 1")
+        # The stale copy is replaced by the source's own text, verbatim...
+        self.assertIn("overall_soundscape: Clear dry English speech in a quiet room.", fixed)
+        self.assertNotIn("florest sounds", fixed)
+        # ...the section the prompt never had is appended in canonical order...
+        self.assertIn("non_diegetic_music: N/A\n\nnon_diegetic_audio: N/A", fixed)
+        # ...and nothing else moves: the dialogue and the description stay byte-identical.
+        self.assertIn("<Subject 1> (S1) says: <d>[English] Hello.</d>", fixed)
+        self.assertIn("detailed_description: [Shot 1] She talks.", fixed)
+        self.assertEqual(fixed.index("overall_soundscape"), stale.index("overall_soundscape"))
+        # A prompt that already carries the source's sections is returned unchanged, so a
+        # render whose audio prompt is whole behaves exactly as it did before.
+        self.assertEqual(nodes._preserve_audio_prompt_sections(source, source), source)
+        self.assertEqual(nodes._preserve_audio_prompt_sections(fixed, source), fixed)
+        # A source prompt with no sound sections leaves the prompt alone, and an empty
+        # prompt is returned as it came.
+        self.assertEqual(nodes._preserve_audio_prompt_sections(stale, "summary: nothing"), stale)
+        self.assertEqual(nodes._preserve_audio_prompt_sections("", source), "")
+        # Both teacher-audio paths ask for the sections, and the video prompt is untouched.
+        text = (PLUGIN_ROOT / "nodes.py").read_text(encoding="utf-8")
+        self.assertEqual(text.count("_preserve_audio_prompt_sections(chunk_audio_prompt, prompt, _chunk_span(index + 1, index + 1))"), 1)
+        self.assertEqual(text.count("_preserve_audio_prompt_sections(teacher_prompt, prompt, _chunk_span(audio_index + 1, audio_index + 1))"), 1)
+        self.assertNotIn("_preserve_audio_prompt_sections(chunk_prompt", text)
+        self.assertEqual(nodes.AUDIO_PROMPT_SECTIONS, ("overall_soundscape", "non_diegetic_music", "non_diegetic_audio"))
+
+
+    def test_chunk_type_offers_shot_sized_chunks_and_feeds_the_plan(self):
+        """The shot-sized mode is a schema choice, and the plan receives the prompt's shots."""
+        source = (PLUGIN_ROOT / "nodes.py").read_text(encoding="utf-8")
+        self.assertEqual(nodes.CHUNK_TYPE_MODES, ("chunk_frames", "shot size"))
+        self.assertIn('io.Combo.Input("chunk_type", options=list(CHUNK_TYPE_MODES), default=CHUNK_TYPE_MODES[0]', source)
+        self.assertIn('chunk_type="chunk_frames",', source)
+        # The plan is asked for the shots, and only when the mode asks for them.
+        self.assertIn("if chunk_type == CHUNK_TYPE_SHOT_SIZE:", source)
+        # The layout lives in one shared planner now, which is what keeps the baker honest.
+        self.assertIn("plan = TaoMateStreaming.request_plan(video_t, audio_t, chunk_frames, video_continuation, shot_frames)", source)
+        self.assertEqual(source.count("def _chunk_prompt_layout("), 1)
+        self.assertEqual(source.count("layout = _chunk_prompt_layout("), 1)
+        self.assertIn("shot_frames = [(start, end) for _number, start, end, _body in _parse_prompt_shots(prompt, source_frames, fps)[1]]", source)
+        # A short shot is the owner's problem under TaoMate, but masked packing copies the overlap
+        # inside the chunk, so that combination is refused with the chunks named and their lengths.
+        self.assertIn("if short_chunks and use_masked_av_mode:", source)
+        self.assertIn("smaller than video_continuation", source)
+        self.assertIn('", ".join("%d (%d frames)" % item for item in short_chunks)', source)
+
+
+    def test_no_diagnostic_hands_text_to_a_numeric_conversion(self):
+        """A malformed diagnostic raises inside the logger and kills the render.
+
+        `logging.warning("Chunk%s %d frame(s)", "s", "s 4, 6")` has two conversions for two
+        arguments and still raises, because %d is handed text — that is the crash a short
+        shot-mode chunk produced. Every format string in the plugin is checked for a numeric
+        conversion whose argument is visibly text.
+        """
+        problems = []
+        for path in sorted([PLUGIN_ROOT / "nodes.py", PLUGIN_ROOT / "preview.py"] + sorted((PLUGIN_ROOT / "python").glob("*.py"))):
+            problems.extend(_format_string_problems(path))
+        self.assertEqual(problems, [], "\n".join(problems))
+
+
+    def test_shot_mode_chunks_carry_one_unstamped_shot_and_nothing_else(self):
+        """A shot-mode chunk is its own shot: one marker, no timestamp, no sampler prose."""
+        prompt = (
+            "summary: A test render.\n"
+            "integrated_multimodal_description: Style first.\n"
+            "subject_definitions:\n<Subject 1> is the runner.\n"
+            "detailed_description: [Shot 1] She runs down the lane.\n"
+            "[Shot 2] At 00:01.667, The camera cuts to her face.\n"
+            "[Shot 3] At 00:03.333, She stops.\n"
+            "overall_soundscape: Wind and cicadas.\n"
+            "non_diegetic_music: N/A\n"
+        )
+        markers, shots, _end = nodes._parse_prompt_shots(prompt, 120, 24.0)
+        self.assertEqual([shot[1] for shot in shots], [0, 40, 80])
+        chunk = nodes._shot_size_chunk_prompt(prompt, shots, 40, 80)
+        # The source's own number stays, and no timestamp is invented for it.
+        self.assertIn("[Shot 2]", chunk)
+        self.assertNotRegex(chunk, r"\[\s*Shot\s+\d+\s*\]\s*At\b")
+        self.assertNotIn("At 00:", chunk)
+        # One shot only, and the global sections stand as the owner wrote them.
+        self.assertNotIn("[Shot 1]", chunk)
+        self.assertNotIn("[Shot 3]", chunk)
+        self.assertIn("The camera cuts to her face.", chunk)
+        self.assertIn("summary: A test render.", chunk)
+        self.assertIn("overall_soundscape: Wind and cicadas.", chunk)
+        # The plan's seam is the shot start snapped to H3's token grid, so the chunk's first
+        # content frame can sit a frame or two before the frame the prompt names.
+        snapped = nodes._shot_size_chunk_prompt(prompt, shots, 38, 82)
+        self.assertIn("[Shot 2]", snapped)
+        self.assertNotIn("[Shot 1]", snapped)
+
+        # The real seam: a shot chunk carries the five-frame halo of the previous chunk, so its
+        # window reaches past the next shot's start. The plain planner then stamps that next shot
+        # into the chunk and names the continuation reference, which is what shot mode keeps out.
+        plan = [
+            {"frame_start": 0, "frame_end": 40, "output_trim_frames": 0},
+            {"frame_start": 35, "frame_end": 82, "output_trim_frames": 5},
+            {"frame_start": 75, "frame_end": 120, "output_trim_frames": 5},
+        ]
+        plain = nodes._planned_chunk_prompts(prompt, plan, plan, 24.0, 0, 39, True, False, 1, 1, legacy=True)
+        self.assertEqual(plain[1][0].count("[Shot"), 2, "the plain planner puts the next shot in the chunk")
+        self.assertIn("At 00:", plain[1][0])
+        self.assertIn("Preserve the supplied opening frames", plain[1][0])
+        self.assertIn("Continue the established shot without additional dialogue", plain[2][0])
+
+        planned = nodes._planned_chunk_prompts(prompt, plan, plan, 24.0, 0, 39, True, False, 1, 1, legacy=True, shot_size=True)
+        banned = (
+            "Preserve the supplied opening frames",
+            "Continue directly from",
+            "The camera stays fixed",
+            "Continue the established shot without additional dialogue",
+            "continuation source",
+            "<Audio 1>",
+        )
+        expected = ("[Shot 1] She runs down the lane.", "[Shot 2] The camera cuts to her face.", "[Shot 3] She stops.")
+        for index, (chunk_prompt, _debug_prompt) in enumerate(planned):
+            flattened = " ".join(chunk_prompt.split())
+            self.assertEqual(chunk_prompt.count("[Shot"), 1, "chunk %d must hold exactly one shot" % (index + 1))
+            self.assertNotIn("At 00:", chunk_prompt, "chunk %d must not be stamped" % (index + 1))
+            self.assertIn(expected[index], flattened, "chunk %d must be its own shot's prose" % (index + 1))
+            for sentence in banned:
+                self.assertNotIn(sentence, chunk_prompt, "chunk %d must not carry %r" % (index + 1, sentence))
+
+
+    def test_a_take_without_dialogue_is_not_transcribed(self):
+        """Whisper is paid for only where the prompt asks for words."""
+        class _RecordingTranscriber:
+            def __init__(self):
+                self.calls = 0
+
+            def transcribe(self, _waveform, _sample_rate):
+                self.calls += 1
+                return {"text": "noise", "words": ({"word": "noise", "probability": 0.9},), "language": "en"}
+
+        silent = "detailed_description: [Shot 4] Heman dismounts."
+        spoken = 'detailed_description: [Shot 3] Tila (S2) says: <d>[English]He-man!</d>'
+        self.assertFalse(nodes._prompt_asks_for_speech(silent))
+        self.assertTrue(nodes._prompt_asks_for_speech(spoken))
+        recorder = _RecordingTranscriber()
+        recognized = nodes._transcribe_teacher_take(recorder, silent, None, 16000)
+        self.assertEqual(recorder.calls, 0)
+        self.assertEqual(recognized["text"], "")
+        self.assertEqual(tuple(recognized["words"]), ())
+        # The placeholder is a take that matches the no-dialogue prompt, so a chunk with no words
+        # is never re-sampled for wording it was never asked to speak.
+        self.assertTrue(nodes._teacher_take_matches_dialogue(nodes._preview_subtitle(silent), recognized["text"]))
+        self.assertIsNone(nodes._silent_subchunk_prompts({"frame_start": 0, "frame_end": 39}, recognized, silent))
+        spoken_take = nodes._transcribe_teacher_take(recorder, spoken, None, 16000)
+        self.assertEqual(recorder.calls, 1)
+        self.assertEqual(spoken_take["text"], "noise")
+
+    def test_prompt_pre_production_disabled_passes_raw_prompt_verbatim_across_chunks_and_stages(self):
+        """Disabling prompt-pre-production leaves the raw source prompt untouched across every chunk, audio pass, and sub-chunk."""
+        raw_prompt = "subject_definitions:\n<Subject 1> is Alice.\n\nsummary: Opening summary.\n\nretention_analysis:\nKeep Alice.\n\ndetailed_description: [Shot 1] Alice enters. <Subject 1> (S1) says: <d>[English] First line.</d> [Shot 2] At 00:02.000, Alice turns. <Subject 1> (S1) says: <d>[English] Second line.</d>\n\noverall_soundscape: Soft wind."
+        # Disabled mode must not slice shots, rewrite summary, or inject continuation instructions.
+        disabled_layout = nodes._chunk_prompt_layout(32, nodes._audio_steps(107), 24, 56, 22, nodes.VIDEO_CONTINUATION_METHOD_TAOMATE, "chunk_frames", raw_prompt, (), prompt_pre_production=False)
+        self.assertGreater(len(disabled_layout["active_plan"]), 1)
+        self.assertEqual([item[0] for item in disabled_layout["planned_prompts"]], [raw_prompt for _chunk in disabled_layout["active_plan"]])
+        bundle = disabled_layout["bundle"]
+        for chunk_index, chunk in enumerate(disabled_layout["active_plan"], start=1):
+            self.assertEqual(bundle.video(chunk_index), raw_prompt.strip())
+            self.assertEqual(bundle.audio(chunk_index), raw_prompt.strip())
+            self.assertEqual(bundle.subchunks(chunk_index), [raw_prompt.strip() for _phase in (chunk.get("phases") or (chunk,))])
+        # Enabled mode preserves existing chunk slicing and continuation summary rewriting.
+        enabled_layout = nodes._chunk_prompt_layout(22, nodes._audio_steps(73), 24, 39, 5, nodes.VIDEO_CONTINUATION_METHOD_MASKED_AV, "chunk_frames", raw_prompt, (), prompt_pre_production=True)
+        self.assertNotEqual(enabled_layout["bundle"].video(2), raw_prompt.strip())
+
+    def test_prompt_pre_production_disabled_bypasses_connected_provider_and_taomate_prompt_edits(self):
+        """When prompt-pre-production is False (default), connected pre_production is ignored and TaoMate prompt-mangling hooks stay off."""
+        source = (PLUGIN_ROOT / "nodes.py").read_text(encoding="utf-8")
+        # Confirm the execute path reads the hyphenated switch defaulting to False and bypasses pre_production when disabled.
+        self.assertIn('prompt_pre_production = bool(_deprecated_inputs.get("prompt-pre-production", False))', source)
+        self.assertIn("if not prompt_pre_production:", source)
+        self.assertIn("on_audio_candidate=retry_audio_first_candidate if prompt_pre_production and TOGGLE_TAOMATE_DIVERGENCY_AUDIO_TRANSCRIPT_RETRY and audio_vae is not None else None", source)
+        self.assertIn("on_audio_candidate=retry_chunk_teacher_audio if prompt_pre_production and audio_teacher_enabled and TOGGLE_TAOMATE_DIVERGENCY_AUDIO_TRANSCRIPT_RETRY and audio_vae is not None and not audio_first_enabled else None", source)
+        self.assertIn("silent_prompts = _silent_subchunk_prompts(chunk, transcript, chunk_prompt) if prompt_pre_production else {}", source)
+        self.assertIn("silent_prompts = _silent_subchunk_prompts(chunk, recognized, chunk_prompt) if prompt_pre_production else {}", source)
+
+    def test_reusable_positive_conditioning_preserves_video_ref2va_without_qwen(self):
+        """Reusing pre-encoded positive conditioning preserves video Ref2VA refs and skips Qwen when prompt and refs are unchanged."""
+        cross_attn = torch.ones((1, 4, 8))
+        token_tags = torch.tensor([[1, 2, 3, 4]])
+        video_ref = {"kind": "video", "latent": torch.zeros((1, 24, 2, 2, 2))}
+        positive = [{"cross_attn": cross_attn, "minimax_token_tags": token_tags, "minimax_refs": [video_ref]}]
+        reused = nodes._reusable_positive_conditioning(positive, "A sunlit room.", "A sunlit room.", ())
+        self.assertIsNotNone(reused)
+        self.assertIs(reused[0], cross_attn)
+        self.assertIs(reused[1]["minimax_token_tags"], token_tags)
+        # Applying reused conditioning to a chunk keeps the original video Ref2VA reference intact.
+        conds = nodes._conditioning_for_chunk({"positive": [positive[0].copy()]}, 0, 56, reused)
+        self.assertIs(conds["positive"][0]["cross_attn"], cross_attn)
+        self.assertIs(conds["positive"][0]["minimax_token_tags"], token_tags)
+        self.assertEqual(conds["positive"][0]["minimax_refs"], [video_ref])
+        # Appending a Video1 reference or changing the chunk prompt requires fresh Qwen encoding.
+        self.assertIsNone(nodes._reusable_positive_conditioning(positive, "A sunlit room.", "A sunlit room.", ({"type": "video"},)))
+        self.assertIsNone(nodes._reusable_positive_conditioning(positive, "A sunlit room.", "A different prompt.", ()))
+
+    def test_taomate_audio_teacher_disabled_skips_teacher_and_runs_normal_joint_sigmas(self):
+        """Disabling taomate_audio_teacher skips Base10AudioTeacher so TaoMate accepts partial-denoise sigmas."""
+        taomate_module = importlib.import_module("ComfyUI-HR-Endless-Sampler.python.taomate")
+        streaming = taomate_module.TaoMateStreaming(audio_teacher=False)
+        self.assertFalse(streaming.enable_audio_teacher)
+        self.assertIsNone(streaming.audio_teacher)
+        # Verify sample() passes the raw model and partial-denoise sigmas directly without invoking TeacherGuidedModel.
+        captured = {}
+        fake_video_shape = (1, 24, 1, 2, 2)
+        streaming.video_shape = fake_video_shape
+        streaming.renormalize = lambda packed: packed
+
+        def fake_solver(model, x, sigmas, extra_args=None, callback=None, disable=None, **opts):
+            captured["model"] = model
+            captured["sigmas"] = sigmas.tolist()
+            return x
+
+        def fake_model(x, timestep, **kwargs):
+            captured["clean_timestep"] = timestep.tolist()
+            return x
+
+        partial_sigmas = torch.tensor([0.909375, 0.85714, 0.66667, 0.0], dtype=torch.float32)
+        packed = torch.zeros((1, 24 * 1 * 2 * 2 + 32 * 4), dtype=torch.float32)
+        out = streaming.sample(fake_model, packed, partial_sigmas, sampler_function=fake_solver)
+        self.assertIs(captured["model"], fake_model)
+        self.assertEqual([round(v, 5) for v in captured["sigmas"]], [0.90938, 0.85714, 0.66667, 0.0])
+        self.assertEqual(captured["clean_timestep"], [0.0])
+        self.assertEqual(tuple(out.shape), tuple(packed.shape))
+        # Verify nodes.py wires taomate_audio_teacher cleanly into TaoMateStreaming and guards fp32 override.
+        source = (PLUGIN_ROOT / "nodes.py").read_text(encoding="utf-8")
+        self.assertIn("audio_teacher_enabled = bool(taomate_audio_teacher)", source)
+        self.assertIn("audio_first_enabled = bool(TOGGLE_TAOMATE_DIVERGENCY_AUDIO_FIRST) if audio_teacher_enabled else False", source)
+        self.assertIn("taomate_backend = TaoMateStreaming(kv_cache_compression=kv_cache_compression, kv_remember=kv_remember, audio_teacher=audio_teacher_enabled)", source)
+        self.assertIn("if taomate_backend is not None and taomate_backend.audio_teacher is not None:", source)
+
+
+_CONVERSION = re.compile(r"%[-#0 +]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[hlL]?([diouxXeEfFgGcrsa%])")
+_NUMERIC_CONVERSIONS = set("diouxXeEfFgG")
+_LOG_METHODS = {"debug", "info", "warning", "error", "critical", "exception", "warn", "log"}
+
+
+def _argument_kind(node):
+    """Name the statically visible kind of one format argument, or None when it is unknown."""
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):
+            return "text"
+        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return "number"
+        return None
+    if isinstance(node, ast.JoinedStr):
+        return "text"
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return "text" if "text" in (_argument_kind(node.left), _argument_kind(node.right)) else None
+    if isinstance(node, ast.Call):
+        name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+        if name in ("join", "str", "format", "lower", "strip", "replace", "capitalize"):
+            return "text"
+    return None
+
+
+def _format_problem(path, line, fmt, arguments):
+    """Report one format string whose conversions its arguments cannot satisfy."""
+    conversions = [match.group(1) for match in _CONVERSION.finditer(fmt) if match.group(1) != "%"]
+    if len(conversions) != len(arguments):
+        return "%s:%d: %d conversion(s) for %d argument(s): %s" % (path.name, line, len(conversions), len(arguments), fmt[:70])
+    for conversion, argument in zip(conversions, arguments):
+        if conversion in _NUMERIC_CONVERSIONS and _argument_kind(argument) == "text":
+            return "%s:%d: %%%s is handed text: %s" % (path.name, line, conversion, fmt[:70])
+    return None
+
+
+def _format_string_problems(path):
+    """Check both the `%` operator and the logging-argument form of every format string."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    problems = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod) and isinstance(node.left, ast.Constant) and isinstance(node.left.value, str) and isinstance(node.right, ast.Tuple) and not any(isinstance(item, ast.Starred) for item in node.right.elts):
+            found = _format_problem(path, node.lineno, node.left.value, node.right.elts)
+            if found:
+                problems.append(found)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _LOG_METHODS and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+            rest = node.args[1:]
+            if len(rest) >= 2 and not isinstance(rest[0], ast.Dict) and not any(isinstance(item, ast.Starred) for item in rest):
+                found = _format_problem(path, node.lineno, node.args[0].value, rest)
+                if found:
+                    problems.append(found)
+    return problems
 
 
 if __name__ == "__main__":

@@ -52,11 +52,28 @@ function createControlsAutohide(elements, { delayMs = 3000, isFullscreen, isPlay
 }
 
 
+// Every field a prompt can start a new section with, so a section never runs into the next one.
+const PROMPT_SECTION_HEADER = "subject_definitions|summary|retention_analysis|detailed_description|integrated_multimodal_description|overall_soundscape|non_diegetic_music|non_diegetic_audio";
+
+
+function promptDescriptionField(prompt, field) {
+    // A description is the text under its own label, and it ends at the next section header.
+    const pattern = new RegExp("(?:^|\\n)[ \\t]*" + field + "[ \\t]*:[ \\t]*([\\s\\S]*?)(?=\\n[ \\t]*(?:" + PROMPT_SECTION_HEADER + ")[ \\t]*:|$)", "i");
+    const match = String(prompt || "").match(pattern);
+    return match ? match[1].trim() : "";
+}
+
+
 function chunkPromptDescription(chunk, fallback=true) {
-    // The actual H3 prompt is authoritative, including runs without a director.
+    // The actual H3 prompt is authoritative, including runs without a director. A source prompt
+    // can carry both description fields, and the style paragraph comes first in some of them, so
+    // the shot description is looked for first: the teacher-audio view is about the words, and
+    // reading the style block there hid every attempt's actual description.
+    // The stage's own text is what this describes: a caller that wants the teacher-audio wording
+    // passes that text, never the video prompt standing in for it.
     const prompt = String(chunk.h3_prompt || "");
-    const field = prompt.match(/(?:^|\n)[ \t]*(?:detailed_description|integrated_multimodal_description)[ \t]*:[ \t]*([\s\S]*?)(?=\n[ \t]*(?:overall_soundscape|non_diegetic_music|retention_analysis|summary)[ \t]*:|$)/i);
-    if (field) return field[1].trim();
+    const field = promptDescriptionField(prompt, "detailed_description") || promptDescriptionField(prompt, "integrated_multimodal_description");
+    if (field) return field;
     // The teacher-audio attempt view asks for that section alone, so it never
     // falls back to Gemma's description: two attempts would read identically.
     return fallback ? String(chunk.gemma_detailed_description || "").trim() : "";
@@ -89,14 +106,42 @@ function subchunkAt(range, fraction) {
 }
 
 
+function frameLabelText(frameNumber, chunkRanges, shotRanges) {
+    // The yellow label over the picture names the source shot, the chunk, the sub-chunk this
+    // frame falls in and then the frame number itself. A chunk that reports a single sub-chunk
+    // keeps the shorter label, so a render without TaoMate phases reads exactly as it did.
+    if (frameNumber == null) return "";
+    const bound = value => (value == null ? NaN : Number(value));
+    const frame = Math.round(Number(frameNumber));
+    const contains = range => Number.isFinite(bound(range?.start)) && Number.isFinite(bound(range?.end)) && frame >= bound(range.start) && frame <= bound(range.end);
+    const chunk = (chunkRanges || []).find(contains);
+    const chunkNumber = Number(chunk?.chunk);
+    if (!Number.isFinite(chunkNumber)) return `${frame}`;
+    // A cache restore can lack source-shot brackets, but the frame label must still retain
+    // its chunk identity.
+    const shot = (shotRanges || []).find(contains);
+    const shotNumber = Number(shot?.shot) || 1;
+    const start = bound(chunk.start);
+    const end = bound(chunk.end);
+    const subchunk = end >= start ? subchunkAt(chunk, (frame - start + 0.5) / (end - start + 1)) : { number: 1, count: 1 };
+    return `S${Math.round(shotNumber)}/C${Math.round(chunkNumber)}${subchunk.count > 1 ? `.${subchunk.number}` : ""}/${frame}`;
+}
+
+
 function subchunkPrompt(range, number) {
-    // A sub-chunk whose own audio window holds no speech is prompted without the
-    // dialogue, so H3 is not told to speak where the take was silent. Every other
-    // sub-chunk is prompted with the chunk's own text.
+    // What this sub-chunk was really prompted with. The render publishes an entry for every phase
+    // that departs from the chunk's own text — the editor's wording where the owner wrote one, the
+    // dialogue-less text where the take said nothing in that window — and every other sub-chunk is
+    // prompted with the chunk's text.
+    const written = range?.subchunk_prompts?.[String(number)];
     const silent = Array.isArray(range?.subchunk_silent_numbers) ? range.subchunk_silent_numbers.map(value => Number(value)) : [];
-    if (silent.includes(Number(number))) {
-        return { prompt: String(range.subchunk_silent_prompt || "").trim(), silent: true };
-    }
+    const isSilent = silent.includes(Number(number));
+    if (typeof written === "string" && written.trim()) return { prompt: written.trim(), silent: isSilent };
+    if (isSilent) return { prompt: String(range.subchunk_silent_prompt || "").trim(), silent: true };
+    // The chunk's text stands in for a sub-chunk only once that chunk's video pass has encoded it.
+    // Before that, this sub-chunk has no prompt at all: during the teacher-audio pass nothing has
+    // been rendered for it yet, and showing the chunk's plan there invents a prompt.
+    if (range?.h3_prompt_planned) return { prompt: "", silent: false };
     return { prompt: String(range?.h3_prompt || "").trim(), silent: false };
 }
 
@@ -135,8 +180,11 @@ function audioTeacherAttempts(range) {
     // accepted as it was, or the first take and every retry that rejected one.
     const listed = Array.isArray(range.audio_teacher_attempts) ? range.audio_teacher_attempts : [];
     const attempts = listed.map(text => String(text || "").trim()).filter(Boolean);
-    if (!attempts.length) {
-        const single = String(range.audio_teacher_prompt || range.h3_prompt || "").trim();
+    if (!attempts.length && !range?.audio_teacher_prompt_planned) {
+        // The audio stage's own text names the take: the video prompt is a different text
+        // encoded by a different pass, so it is never shown as what the audio teacher heard, and a
+        // text the stage has not run with yet is not shown either.
+        const single = String(range.audio_teacher_prompt || "").trim();
         if (single) attempts.push(single);
     }
     return attempts;
@@ -275,6 +323,8 @@ const PROMPT_SECTION_COLORS = {
 const PROMPT_SECTION_NEUTRAL = "#b8b8d0";
 // The section the plain tooltip shows on its own, framed exactly as the Shift view frames it.
 const PROMPT_DESCRIPTION_FIELDS = ["detailed_description", "integrated_multimodal_description"];
+// The three sections an audio render needs from the source prompt, whatever the director wrote.
+const PROMPT_AUDIO_FIELDS = ["overall_soundscape", "non_diegetic_music", "non_diegetic_audio"];
 
 
 // The field a section header names, without its colon: `detailed_description`.
@@ -293,7 +343,7 @@ function promptSections(text) {
     // line start and every section keeps its header verbatim, so the text is only
     // grouped, never rewritten on its way to the tooltip.
     const source = String(text || "");
-    const headers = [...source.matchAll(/^[ \t]*(?:subject_definitions|summary|retention_analysis|detailed_description|integrated_multimodal_description|overall_soundscape|non_diegetic_music|non_diegetic_audio)[ \t]*:/gim)];
+    const headers = [...source.matchAll(new RegExp("^[ \\t]*(?:" + PROMPT_SECTION_HEADER + ")[ \\t]*:", "gim"))];
     const sections = [];
     if (!headers.length) {
         if (source) sections.push({ label: "", start: 0, headerEnd: 0, end: source.length });
@@ -462,7 +512,7 @@ function createColoredChunkTooltip() {
         setLeaveGuard(guard) {
             leaveGuard = guard;
         },
-        show(event, { help, chunk, timing, description, retentionAnalysis, fullPrompt, teacherAudioPrompt, showFullPrompt, attempts, attemptTranscripts, showAttempts, showNothing, subchunk, subchunkBody, subchunkHeard, shotRanges, colors, waitingText }) {
+        show(event, { help, chunk, frames, timing, description, retentionAnalysis, fullPrompt, teacherAudioPrompt, videoPlanned, audioPlanned, showFullPrompt, attempts, attemptTranscripts, showAttempts, showNothing, subchunk, subchunkBody, subchunkHeard, shotRanges, colors, waitingText }) {
             tooltip.replaceChildren();
             line(help, "color:#999;margin-bottom:6px;");
             const chunkNumber = Number(chunk.chunk) || 1;
@@ -477,7 +527,16 @@ function createColoredChunkTooltip() {
             // A chunk with sub-chunks names the one under the pointer on its own title, so the
             // prompt below is never mistaken for the whole chunk's.
             const pointed = subchunk && subchunk.count > 1 ? subchunk : null;
-            entry(pointed ? `Chunk ${chunkNumber}.${pointed.number} / ${pointed.count}` : `Chunk ${chunkNumber}`, `color:${chunkColor};font-weight:700;`);
+            // How big the chunk is: its own frames, and the H3 latents that carry them. The plan
+            // knows the tokens; without them they are the phase's own readings of those frames.
+            // The size is the pointed sub-chunk's own share of the chunk, not the chunk's: a
+            // phase's frames always land on a token boundary, so its latents follow from them.
+            const phaseWork = Array.isArray(chunk.taomate_phase_work) ? chunk.taomate_phase_work : [];
+            const pointedFrames = pointed && phaseWork.length >= pointed.number ? Math.max(0, Number(phaseWork[pointed.number - 1]) || 0) : 0;
+            const frameCount = pointedFrames || Math.max(0, Number(frames) || 0);
+            const latentCount = pointedFrames ? h3TokensForFrames(pointedFrames) : frameCount ? Number(chunk.taomate_video_tokens) || h3TokensForFrames(frameCount) : 0;
+            const size = frameCount ? ` [ ${frameCount} frames | ${latentCount} latents ]` : "";
+            entry(`${pointed ? `Chunk ${chunkNumber}.${pointed.number} / ${pointed.count}` : `Chunk ${chunkNumber}`}${size}`, `color:${chunkColor};font-weight:700;`);
             if (timing.length) {
                 for (const item of timing) entry(item, "color:#bbb;");
             } else {
@@ -531,12 +590,25 @@ function createColoredChunkTooltip() {
                         : `padding:5px 7px;border-left:3px solid ${tint.accent};border-radius:3px;color:#cfcfcf;background:color-mix(in srgb, ${tint.accent} 32%, black);`;
                     card.appendChild(block);
                 }
+                // The audio render also carries the room tone, the music and the non-diegetic
+                // audio the source describes. Every attempt shares those sections, so they are
+                // shown once below the takes instead of repeated inside each one.
+                const soundSections = promptSectionBlocks(String(listed[0] || teacherAudioPrompt || ""), chunk, shotRanges, colors, PROMPT_AUDIO_FIELDS);
+                if (soundSections.length) {
+                    entry("Audio prompt sound sections:", "color:#bbb;margin-top:7px;margin-bottom:2px;");
+                    for (const section of soundSections) card.appendChild(section);
+                }
             } else if (showFullPrompt) {
                 // Shift shows everything: both prompts when they differ, every section of each.
-                // Two prompts need their names to be told apart; one carries its own headers.
+                // Two prompts need their names to be told apart; one carries its own headers. Each
+                // label says whether that stage has run yet, so a planned text is never read as one
+                // the model was handed.
+                const stageLabel = (name, planned) => `${name}${planned ? " (planned, not executed yet):" : ":"}`;
                 const prompts = teacherAudioPrompt && teacherAudioPrompt !== fullPrompt
-                    ? [["Audio prompt:", teacherAudioPrompt], ["Video prompt:", fullPrompt]]
-                    : [["", fullPrompt || teacherAudioPrompt]];
+                    ? [[stageLabel("Audio prompt", audioPlanned), teacherAudioPrompt], [stageLabel("Video prompt", videoPlanned), fullPrompt]]
+                    : teacherAudioPrompt
+                        ? [[stageLabel("Audio prompt", audioPlanned), teacherAudioPrompt]]
+                        : [[stageLabel("Video prompt", videoPlanned), fullPrompt]];
                 for (const [label, text] of prompts) {
                     if (label) entry(label, "color:#bbb;margin-top:7px;margin-bottom:2px;");
                     if (!text) {
@@ -547,7 +619,9 @@ function createColoredChunkTooltip() {
                 }
             } else {
                 // The plain view is the Shift view's detailed_description section alone, framed
-                // the same way: its own color, its bold header and its own background.
+                // the same way: its own color, its bold header and its own background. A chunk the
+                // video pass has not reached shows nothing at all: its plan is not a prompt it was
+                // given, and the audio stage's text lives behind Ctrl.
                 const framed = fullPrompt ? promptSectionBlocks(fullPrompt, chunk, shotRanges, colors, PROMPT_DESCRIPTION_FIELDS) : [];
                 // A description that carries no such field (a legacy chunk, or Gemma's own text)
                 // still shows its body, unframed.
@@ -579,6 +653,30 @@ function createColoredChunkTooltip() {
             tooltip.remove();
         },
     };
+}
+
+
+// H3's global 1,4,4,4,4 temporal phase: one latent token carries one frame, then four, so a
+// chunk's frame span and its latent count are two readings of the same plan.
+const H3_FRAMES_PER_TOKEN = [1, 4, 4, 4, 4];
+const H3_FRAMES_PER_GROUP = H3_FRAMES_PER_TOKEN.reduce((sum, value) => sum + value, 0);
+
+
+function h3TokensForFrames(frames) {
+    // The token count whose own frame span covers those frames. A span that does not land on
+    // a token boundary reports the first token count that reaches it.
+    const count = Math.max(0, Math.floor(Number(frames) || 0));
+    if (!count) return 0;
+    const groups = Math.floor(count / H3_FRAMES_PER_GROUP);
+    const remainder = count - groups * H3_FRAMES_PER_GROUP;
+    let tokens = groups * H3_FRAMES_PER_TOKEN.length;
+    let covered = 0;
+    for (const span of H3_FRAMES_PER_TOKEN) {
+        if (covered >= remainder) break;
+        covered += span;
+        tokens++;
+    }
+    return tokens;
 }
 
 
@@ -1130,7 +1228,7 @@ app.registerExtension({
                         // The cache cannot be used for this render, and the run replaces
                         // it, so warn at the top of the UI instead of painting the node.
                         cacheReuseLabel.style.display = "none";
-                        warnToast("Teacher audio cache is incompatible with this render", audio.run_reason || "");
+                        warnToast("Teacher audio cache is incompatible with this render", audio.run_reason || "", true);
                         return;
                     }
                     cacheReuseLabel.style.color = "#69b76f";
@@ -1234,7 +1332,7 @@ app.registerExtension({
             // The status poll runs every few seconds, so an identical warning is only
             // raised once until the message changes.
             let lastWarnToast = "";
-            function warnToast(summary, detail="") {
+            function warnToast(summary, detail="", sticky=false) {
                 const text = `${summary || ""}\n${detail || ""}`;
                 if (text === lastWarnToast) return true;
                 const toast = app?.extensionManager?.toast;
@@ -1249,7 +1347,7 @@ app.registerExtension({
                     severity: "warn",
                     summary: String(summary || ""),
                     detail: String(detail || ""),
-                    life: 8000,
+                    ...(sticky ? { sticky: true } : { life: 8000 }),
                 });
                 return true;
             }
@@ -2030,13 +2128,22 @@ app.registerExtension({
                 const subchunkHeard = subchunk && Array.isArray(range.subchunk_transcripts)
                     ? String(range.subchunk_transcripts[subchunk.number - 1] || "").trim()
                     : null;
-                const fullPrompt = String(subchunkBody?.prompt || range.h3_prompt || "").trim();
+                // A planned video text is not a prompt this chunk was given: until the video pass
+                // reaches it, this chunk and its sub-chunks have no prompt to show.
+                const plannedVideoText = Boolean(range.h3_prompt_planned) ? "" : String(range.h3_prompt || "").trim();
+                const fullPrompt = String(subchunkBody?.prompt || plannedVideoText || "").trim();
+                // Which of the two stage texts is still a plan: the render clears the flag the
+                // moment that stage encodes its own text.
+                const videoPlanned = Boolean(range.h3_prompt_planned);
+                const audioPlanned = Boolean(range.audio_teacher_prompt_planned);
                 const description = chunkPromptDescription({ h3_prompt: fullPrompt, gemma_detailed_description: range.gemma_detailed_description });
                 const showAttempts = Boolean(event.ctrlKey || ctrlPromptVisible);
                 const showFullPrompt = Boolean(!showAttempts && (event.shiftKey || shiftPromptVisible));
                 const showNothing = Boolean((event.ctrlKey || ctrlPromptVisible) && (event.shiftKey || shiftPromptVisible));
                 const timing = chunkTimingLines(range);
-                const signature = JSON.stringify([description, retentionAnalysis, fullPrompt, teacherAudioPrompt, attempts, attemptTranscripts, showAttempts, showFullPrompt, showNothing, subchunk?.number, subchunk?.count, subchunkBody?.prompt, subchunkBody?.silent, subchunkHeard, timing, shotRanges]);
+                // The chunk's own size, read once: the tooltip states it and the signature watches it.
+                const frames = chunkSpan(index, 1);
+                const signature = JSON.stringify([description, retentionAnalysis, fullPrompt, teacherAudioPrompt, videoPlanned, audioPlanned, attempts, attemptTranscripts, showAttempts, showFullPrompt, showNothing, subchunk?.number, subchunk?.count, subchunkBody?.prompt, subchunkBody?.silent, subchunkHeard, frames, range.taomate_video_tokens, timing, shotRanges]);
                 if (tooltipChunkIndex === index && tooltipSignature === signature) {
                     chunkTooltip.move(event);
                     return;
@@ -2046,11 +2153,14 @@ app.registerExtension({
                 chunkTooltip.show(event, {
                     help: timelineHelp,
                     chunk: range,
+                    frames,
                     timing,
                     description,
                     retentionAnalysis,
                     fullPrompt,
                     teacherAudioPrompt,
+                    videoPlanned,
+                    audioPlanned,
                     showFullPrompt,
                     attempts,
                     attemptTranscripts,
@@ -2117,24 +2227,7 @@ app.registerExtension({
             }
 
             function formatFrameLabel(frameNumber) {
-                if (frameNumber == null) return "";
-                const frame = Math.round(frameNumber);
-                const chunk = chunkRanges.find(range => {
-                    const start = Number(range?.start);
-                    const end = Number(range?.end);
-                    return Number.isFinite(start) && Number.isFinite(end) && frame >= start && frame <= end;
-                });
-                const shot = shotRanges.find(range => {
-                    const start = Number(range?.start);
-                    const end = Number(range?.end);
-                    return Number.isFinite(start) && Number.isFinite(end) && frame >= start && frame <= end;
-                });
-                const chunkNumber = Number(chunk?.chunk);
-                if (!Number.isFinite(chunkNumber)) return `${frame}`;
-                // A cache restore can lack source-shot brackets, but the
-                // frame label must still retain its chunk identity.
-                const shotNumber = Number(shot?.shot) || 1;
-                return `S${Math.round(shotNumber)}/C${Math.round(chunkNumber)}/${frame}`;
+                return frameLabelText(frameNumber, chunkRanges, shotRanges);
             }
 
             function renderTransport() {
@@ -2532,6 +2625,23 @@ app.registerExtension({
             };
             timelineShell.addEventListener("pointerup", finishTimelineDrag);
             timelineShell.addEventListener("pointercancel", finishTimelineDrag);
+            // ComfyUI's canvas sits behind this panel and never sees a wheel aimed at the panel's
+            // own DOM, so the graph would not zoom over the preview. Forwarding the event is what
+            // the frontend does for its own DOM widget layer, so the wheel behaves as it does
+            // anywhere else in the workflow. A tooltip scrolling a long prompt stops the dispatch
+            // before this runs, and the frontend's body-level Ctrl+wheel keeps its own meaning.
+            function forwardWheelToGraph(event) {
+                if (event.defaultPrevented) return;
+                const canvas = app.canvas?.canvas;
+                // The canvas's own listener prepares its event state before it zooms, so the wheel
+                // is re-issued at the canvas rather than handed straight to the zoom call.
+                if (canvas?.dispatchEvent && typeof WheelEvent === "function") {
+                    canvas.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, clientX: event.clientX, clientY: event.clientY, deltaX: event.deltaX, deltaY: event.deltaY, deltaMode: event.deltaMode, ctrlKey: event.ctrlKey, shiftKey: event.shiftKey, altKey: event.altKey, metaKey: event.metaKey }));
+                    return;
+                }
+                app.canvas?.processMouseWheel?.(event);
+            }
+            root.addEventListener("wheel", forwardWheelToGraph, { passive: false });
             root.addEventListener("contextmenu", event => {
                 event.preventDefault();
                 event.stopPropagation();
@@ -2797,8 +2907,14 @@ app.registerExtension({
                     if (range && typeof data.h3_prompt === "string") {
                         range.h3_prompt = data.h3_prompt;
                     }
+                    if (range && typeof data.h3_prompt_planned === "boolean") {
+                        range.h3_prompt_planned = data.h3_prompt_planned;
+                    }
                     if (range && typeof data.audio_teacher_prompt === "string") {
                         range.audio_teacher_prompt = data.audio_teacher_prompt;
+                    }
+                    if (range && typeof data.audio_teacher_prompt_planned === "boolean") {
+                        range.audio_teacher_prompt_planned = data.audio_teacher_prompt_planned;
                     }
                     if (range && Array.isArray(data.audio_teacher_attempts)) {
                         range.audio_teacher_attempts = data.audio_teacher_attempts.map(text => String(text));
@@ -3073,6 +3189,15 @@ app.registerExtension({
                 if (typeof data.h3_prompt === "string" && chunkRanges[index]) {
                     chunkRanges[index].h3_prompt = data.h3_prompt;
                 }
+                if (typeof data.h3_prompt_planned === "boolean" && chunkRanges[index]) {
+                    chunkRanges[index].h3_prompt_planned = data.h3_prompt_planned;
+                }
+                if (typeof data.audio_teacher_prompt === "string" && chunkRanges[index]) {
+                    chunkRanges[index].audio_teacher_prompt = data.audio_teacher_prompt;
+                }
+                if (typeof data.audio_teacher_prompt_planned === "boolean" && chunkRanges[index]) {
+                    chunkRanges[index].audio_teacher_prompt_planned = data.audio_teacher_prompt_planned;
+                }
                 if (chunkRanges[index]) {
                     for (const key of ["h3_render_seconds", "gemma_seconds", "gemma_preproduction_seconds", "chunk_total_seconds"]) {
                         const value = Number(data[key]);
@@ -3267,7 +3392,6 @@ app.registerExtension({
             const resizeObserver = new ResizeObserver(redrawGraphs);
             resizeObserver.observe(graphs);
             node.addDOMWidget("preview", "hr_endless_sampler_preview", root, { serialize: false });
-            node.setSize([Math.max(node.size?.[0] || 460, 460), Math.max(node.size?.[1] || 540, 540)]);
 
             fpsWidget = node.widgets?.find(widget => widget.name === "fps");
             const previousFpsCallback = fpsWidget?.callback;
@@ -3300,6 +3424,7 @@ app.registerExtension({
                 document.removeEventListener("keyup", updatePromptKeys);
                 document.removeEventListener("fullscreenchange", fullscreenChanged);
                 controlsAutohide.stop();
+                root.removeEventListener("wheel", forwardWheelToGraph);
                 closePreviewContextMenu();
                 resizeObserver.disconnect();
                 chunkTooltip.remove();
