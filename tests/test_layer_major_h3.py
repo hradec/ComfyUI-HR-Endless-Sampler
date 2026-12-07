@@ -246,9 +246,39 @@ class LayerMajorH3Test(unittest.TestCase):
             self.assertIn("progress", actions)
             self.assertIn("chunk", actions)
             self.assertIn("complete", actions)
-            phase_labels = [event.get("phase") for event in sent_events if event.get("action") == "phase"]
+            phase_events = [event for event in sent_events if event.get("action") == "phase"]
+            phase_labels = [event.get("phase") for event in phase_events]
             self.assertTrue(any("Layer 1/2" in label for label in phase_labels), phase_labels)
-            self.assertTrue(any("Layer 2/2" in label for label in phase_labels), phase_labels)
+            self.assertTrue(any("Layer 2/2" in label and "s/L" in label and "2L ETA" in label for label in phase_labels), phase_labels)
+            timed_phases = [event for event in phase_events if "layer_step_ms" in event]
+            self.assertGreaterEqual(len(timed_phases), 2, phase_events)
+            self.assertGreater(timed_phases[-1]["layer_step_ms"], 0.0)
+            self.assertAlmostEqual(timed_phases[-1]["layer_fraction"], 1.0, places=5)
+            self.assertAlmostEqual(timed_phases[-1]["layer_eta_ms"], 0.0, places=5)
+
+            # CFG > 1 (two forward passes before step callback): auto-detects 2 passes/step and scales layer_step_ms.
+            sent_events.clear()
+
+            class _CfgInnerExecutor:
+                class_obj = _FakeGuider()
+
+                def __call__(self, noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes=None):
+                    with torch.inference_mode():
+                        layer_wrapper(_FakeExecutor(model), [video_x, audio_x], torch.tensor([900.0], device=device), context, {})
+                        layer_wrapper(_FakeExecutor(model), [video_x, audio_x], torch.tensor([900.0], device=device), context, {})
+                    callback(0, video_x, video_x, 2)
+                    return video_x
+
+            class _CfgBridgeExecutor:
+                class_obj = _FakeGuider()
+
+                def __call__(self, *args, **kwargs):
+                    return preview_wrapper(_CfgInnerExecutor(), *args, **kwargs)
+
+            bridge(_CfgBridgeExecutor(), video_x, video_x, None, sigmas, None, None, True, 0, latent_shapes=None)
+            self.assertEqual(layer_wrapper._passes_per_step, 2)
+            cfg_labels = [event.get("phase") for event in sent_events if event.get("action") == "phase"]
+            self.assertTrue(any("(p2/2)" in label for label in cfg_labels), cfg_labels)
 
             # Managed run (HREndlessSampler already owns current_chunk): standalone auto-close must NOT fire.
             sent_events.clear()

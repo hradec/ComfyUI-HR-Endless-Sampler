@@ -810,6 +810,7 @@ class _AccumulatedPreviewWrapper:
         self.execution_id = 0
         self.chunk_count = 0
         self.current_chunk = None
+        self.current_step = 0
         self.decoder = None
         self.decoder_failed = False
         self.decoder_oom = False
@@ -879,7 +880,7 @@ class _AccumulatedPreviewWrapper:
         })
         return self.execution_id
 
-    def set_phase(self, execution_id, phase, *, chunk=None, audio_step_ms=None):
+    def set_phase(self, execution_id, phase, *, chunk=None, audio_step_ms=None, layer_step_ms=None, layer_fraction=None, layer_eta_ms=None):
         if execution_id != self.execution_id:
             return
         payload = {
@@ -893,6 +894,12 @@ class _AccumulatedPreviewWrapper:
             payload["chunk"] = int(chunk)
         if audio_step_ms is not None:
             payload["audio_step_ms"] = float(audio_step_ms)
+        if layer_step_ms is not None:
+            payload["layer_step_ms"] = float(layer_step_ms)
+        if layer_fraction is not None:
+            payload["layer_fraction"] = float(layer_fraction)
+        if layer_eta_ms is not None:
+            payload["layer_eta_ms"] = float(layer_eta_ms)
         _send(payload)
 
     def set_chunk(self, execution_id, index, sampled_start, sampled_end, output_start, output_end, trim_steps,
@@ -1378,6 +1385,7 @@ class _AccumulatedPreviewWrapper:
         except Exception as error:
             logging.warning(f"HR Endless Sampler preview could not initialize the latent-change graph: {error}")
         timing = {"last_time": time.perf_counter(), "step_ms": [], "signature": initial_signature}
+        self.current_step = 0
         _send({
             "node_id": self.node_id,
             "action": "sample_start",
@@ -1394,6 +1402,7 @@ class _AccumulatedPreviewWrapper:
 
         def preview_callback(step, x0, x, callback_total):
             nonlocal decoder, previewer_name
+            self.current_step = int(step) + 1
             try:
                 video = _packed_video(x0, latent_shapes)
                 if video.ndim == 5:

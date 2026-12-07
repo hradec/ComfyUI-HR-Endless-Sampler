@@ -8,6 +8,7 @@ unchanged with zero prompt slicing or overlap stitching.
 
 import logging
 import math
+import time
 
 import torch
 import torch.nn.functional as F
@@ -25,6 +26,20 @@ _AUTO_VRAM_HEADROOM_BYTES = 4 * 1024 * 1024 * 1024
 _WRAPPER_KEY = "hr_endless_chunk_per_layer_patch"
 _PREVIEW_BRIDGE_KEY = "hr_endless_chunk_per_layer_preview"
 _PREVIEW_WRAPPER_KEY = "hr_endless_sampler_preview"
+_LAYER_TIMING_WINDOW = 8
+
+
+def _format_duration_seconds(seconds):
+    """Format a non-negative duration in seconds matching HR Endless Preview (e.g. 12.3s or 1m 20s)."""
+    sec = max(0.0, float(seconds))
+    if sec < 60.0:
+        return f"{sec:.1f}s"
+    minutes = int(sec // 60)
+    rem = int(round(sec - minutes * 60))
+    if rem >= 60:
+        minutes += 1
+        rem -= 60
+    return f"{minutes}m {rem}s"
 
 
 def _latent_frames_for_video_frames(latent_t, chunk_frames):
@@ -406,16 +421,43 @@ class LayerMajorH3Wrapper:
         self.offload_hidden = str(offload_hidden)
         self._logged_once = False
         self._active_preview_wrappers = ()
+        self._recent_layer_ms = []
+        self._pass_in_step = 0
+        self._passes_per_step = 1
+        self._last_preview_step = None
+        self._last_preview_exec = None
 
-    def _emit_preview_phase(self, phase):
-        """Forward a live layer-progress phase label to any attached HR Endless Sampler Preview wrappers."""
+    def _begin_forward_timing(self):
+        """Advance forward-pass counter within the current denoising step (auto-detects CFG=1 vs CFG>1)."""
+        primary = self._active_preview_wrappers[0] if self._active_preview_wrappers else None
+        exec_id = getattr(primary, "execution_id", 0) if primary is not None else 0
+        cur_step = getattr(primary, "current_step", 0) if primary is not None else 0
+        if exec_id != self._last_preview_exec:
+            self._last_preview_exec = exec_id
+            self._last_preview_step = cur_step
+            self._recent_layer_ms = []
+            self._pass_in_step = 1
+            self._passes_per_step = 1
+            return
+        if cur_step != self._last_preview_step:
+            if self._pass_in_step > 0:
+                self._passes_per_step = self._pass_in_step
+            self._last_preview_step = cur_step
+            self._pass_in_step = 1
+            return
+        self._pass_in_step += 1
+        if self._pass_in_step > self._passes_per_step:
+            self._passes_per_step = self._pass_in_step
+
+    def _emit_preview_phase(self, phase, layer_step_ms=None, layer_fraction=None, layer_eta_ms=None):
+        """Forward a live layer-progress phase label and timing fields to attached HR Endless Preview wrappers."""
         for preview_wrapper in self._active_preview_wrappers:
             execution_id = getattr(preview_wrapper, "execution_id", 0)
             if not execution_id:
                 continue
             current_chunk = getattr(preview_wrapper, "current_chunk", None)
             chunk_idx = current_chunk.get("index") if isinstance(current_chunk, dict) else None
-            preview_wrapper.set_phase(execution_id, phase, chunk=chunk_idx)
+            preview_wrapper.set_phase(execution_id, phase, chunk=chunk_idx, layer_step_ms=layer_step_ms, layer_fraction=layer_fraction, layer_eta_ms=layer_eta_ms)
 
     def __call__(self, executor, *args, **kwargs):
         """Intercept MiniMaxH3Model._forward and execute DiT blocks layer-major."""
@@ -514,12 +556,40 @@ class LayerMajorH3Wrapper:
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(model.blocks), device, transformer_options)
         total_layers = len(model.blocks)
         kv_label = "CPU-stream KV" if kv_on_cpu else "GPU KV"
+        if self._active_preview_wrappers:
+            self._begin_forward_timing()
+        pass_tag = f" (p{self._pass_in_step}/{self._passes_per_step})" if self._passes_per_step > 1 else ""
+        if self._active_preview_wrappers:
+            # Show immediate Layer 1/N feedback; include rolling ETA once we have at least one measured layer.
+            if self._recent_layer_ms:
+                avg_ms = sum(self._recent_layer_ms) / len(self._recent_layer_ms)
+                pass_eta_ms = total_layers * avg_ms
+                est_step_ms = avg_ms * total_layers * self._passes_per_step
+                step_frac = ((self._pass_in_step - 1) * total_layers) / max(1, self._passes_per_step * total_layers)
+                init_label = f"Layer 1/{total_layers}{pass_tag} · {len(video_indices)} chunks ({kv_label}) · {avg_ms / 1000.0:.2f}s/L · {total_layers}L ETA {_format_duration_seconds(pass_eta_ms / 1000.0)}"
+                self._emit_preview_phase(init_label, layer_step_ms=est_step_ms, layer_fraction=step_frac, layer_eta_ms=pass_eta_ms)
+            else:
+                self._emit_preview_phase(f"Layer 1/{total_layers}{pass_tag} · {len(video_indices)} chunks ({kv_label})")
         for i, block in enumerate(model.blocks):
+            layer_t0 = time.perf_counter()
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
             transformer_options["block_index"] = i
-            if self._active_preview_wrappers:
-                self._emit_preview_phase(f"Layer {i + 1}/{total_layers} · {len(video_indices)} chunks ({kv_label})")
             h = _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, self.attention_scope, self.window_chunks, kv_on_cpu, device, dtype, transformer_options)
+            if self._active_preview_wrappers:
+                # Record completed block duration and stream live 50-layer pass ETA + sub-step ETA to preview UI.
+                layer_ms = (time.perf_counter() - layer_t0) * 1000.0
+                self._recent_layer_ms.append(layer_ms)
+                if len(self._recent_layer_ms) > _LAYER_TIMING_WINDOW:
+                    self._recent_layer_ms.pop(0)
+                avg_ms = sum(self._recent_layer_ms) / len(self._recent_layer_ms)
+                completed_layers = i + 1
+                remaining_layers = max(0, total_layers - completed_layers)
+                pass_eta_ms = remaining_layers * avg_ms
+                est_step_ms = avg_ms * total_layers * self._passes_per_step
+                step_frac = min(1.0, ((self._pass_in_step - 1) * total_layers + completed_layers) / max(1, self._passes_per_step * total_layers))
+                next_layer = min(total_layers, completed_layers + 1)
+                layer_label = f"Layer {next_layer}/{total_layers}{pass_tag} · {len(video_indices)} chunks ({kv_label}) · {avg_ms / 1000.0:.2f}s/L · {total_layers}L ETA {_format_duration_seconds(pass_eta_ms / 1000.0)}"
+                self._emit_preview_phase(layer_label, layer_step_ms=est_step_ms, layer_fraction=step_frac, layer_eta_ms=pass_eta_ms)
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
 
         va, vb, _ = next(s for s in layout.segments if s[2] == "video")

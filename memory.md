@@ -7570,6 +7570,14 @@ Changes:
 - `python/layer_major_h3.py`: added `_PreviewBridgeWrapper` on `WrappersMP.OUTER_SAMPLE` to discover any attached `HREndlessSamplerPreview` wrappers and emit live per-layer `set_phase` progress (`Layer i/N · M chunks (GPU|CPU-stream KV)`) during `_forward_layer_major`.
 - `tests/test_layer_major_h3.py`: added `test_standalone_preview_auto_session_and_layer_phase_updates`.
 
+## 2026-12-06 — Add per-layer timing & live sub-step ETA to `HR Endless Preview`
+
+Changes:
+- `python/layer_major_h3.py`: timed every DiT block with a rolling 8-layer average, auto-detected forward passes per step (`CFG=1` vs `CFG>1` via `preview_wrapper.current_step`), formatted per-layer phase text with `s/L` and remaining N-layer pass ETA (e.g. `Layer 12/50 · 4 chunks (GPU KV) · 2.10s/L · 50L ETA 1m 20s`), and streamed `layer_step_ms`, `layer_fraction`, and `layer_eta_ms` via `set_phase()`.
+- `preview.py`: extended `_AccumulatedPreviewWrapper.set_phase()` with optional `layer_step_ms`, `layer_fraction`, `layer_eta_ms` fields and tracked `current_step`.
+- `web/unlimited_preview.js`: consumed `layer_step_ms` and `layer_fraction` from `phase` events so `s/step`, `ETA`, `Est. total`, and the progress bar update live on every single layer and compute accurate remaining time on standalone 1-chunk runs.
+- `tests/test_layer_major_h3.py`: extended preview hook tests to assert `s/L`, `NL ETA`, `layer_step_ms`/`layer_fraction`/`layer_eta_ms`, and CFG=2 auto-detection.
+
 
 
 

@@ -54,3 +54,16 @@ const audioStatus = new Function('phase', 'audioStepMs', `
 assert.deepEqual(audioStatus('TaoMate: audio teacher 1/4 · step 1/3', 2500), {
     displayStep: 1, displayTotalSteps: 3, secondsPerStep: '2.50s/step', phaseLine: 'TaoMate: audio teacher 1/4'
 });
+// Layer-major sub-step timing updates single-chunk step ETA on every layer.
+const layerEstimate = new Function('projectedRenderTiming', 'state', `
+    const {chunkRanges, elapsedSeconds, audioFirstSeconds=null, activeChunk=0, activeSubchunk=null, audioProgress=0, complete=false, totalSteps=2, currentStep=0, averageStepMs=NaN, layerStepMs=NaN, layerFraction=null, layerActive=true} = state;
+    const chunkCount = chunkRanges.length, chunks = [], cachedChunkIndices = new Set();
+    const audioCompletedChunks = new Set();
+    ${source.slice(statusBegin, statusEnd)}
+    return { ...timingEstimate, effectiveStep };
+`);
+const midStep1 = layerEstimate(projectedRenderTiming, {chunkRanges: [{}], elapsedSeconds: 25, totalSteps: 2, currentStep: 0, layerStepMs: 100000, layerFraction: 0.25, layerActive: true});
+assert.equal(midStep1.effectiveStep, 0.25);
+assert.equal(midStep1.etaSeconds, 175);
+assert.equal(midStep1.totalSeconds, 200);
+console.log('Layer-major sub-step ETA checks passed.');

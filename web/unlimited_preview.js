@@ -1651,6 +1651,8 @@ app.registerExtension({
             let completedElapsed = null;
             let audioFirstSeconds = null;
             let audioStepMs = null;
+            let layerStepMs = null;
+            let layerFraction = null;
             let elapsedTimer = null;
             let complete = false;
             let statusProgressAnimation = null;
@@ -2676,7 +2678,8 @@ app.registerExtension({
                 const resolution = previewWidth && previewHeight ? `${previewWidth}×${previewHeight}` : "resolution —";
                 const fps = Number.isFinite(currentPlaybackFps()) ? `${Number(currentPlaybackFps().toFixed(3))} fps` : "fps —";
                 const audioStep = /audio teacher\s+(\d+)\s*\/\s*(\d+).*?step\s+(\d+)\s*\/\s*(\d+)/i.exec(phase || "");
-                const displayedStepMs = audioStep ? audioStepMs : averageStepMs;
+                const liveStepMs = typeof layerStepMs !== "undefined" && Number.isFinite(layerStepMs) ? layerStepMs : averageStepMs;
+                const displayedStepMs = audioStep ? audioStepMs : liveStepMs;
                 const secondsPerStep = Number.isFinite(displayedStepMs) ? `${(displayedStepMs / 1000).toFixed(2)}s/step` : "—s/step";
                 const elapsedSeconds = completedElapsed ?? (startedAt == null ? NaN : (performance.now() - startedAt) / 1000);
                 const elapsed = formatEta(elapsedSeconds);
@@ -2690,7 +2693,8 @@ app.registerExtension({
                 const inspecting = hoverStep == null ? "" : "Inspect · ";
                 const statePrefix = `${complete ? "Complete · " : ""}${paused ? "Paused · " : ""}`;
                 const phaseLine = `${statePrefix}${(phase || "Preparing sampler").replace(/\s*·\s*step\s+\d+\s*\/\s*\d+/i, "")}`;
-                const h3Active = !complete && /h3\s+(?:sampling|inference)/i.test(phase || "");
+                const layerActive = !complete && ((typeof layerFraction !== "undefined" && layerFraction != null) || /^layer\s+\d+\s*\/\s*\d+/i.test(phase || ""));
+                const h3Active = !complete && (/h3\s+(?:sampling|inference)/i.test(phase || "") || layerActive);
                 const audioProgress = audioStep ? Math.max(0, Math.min(1, (Number(audioStep[1]) - 1 + Number(audioStep[3]) / Math.max(1, Number(audioStep[4]))) / Math.max(1, Number(audioStep[2])))) : 0;
                 const audioFirstMode = chunkRanges.some(range => range.taomate_audio_first === true) || audioFirstSeconds != null;
                 const audioPrepass = audioFirstMode && audioFirstSeconds == null && !complete;
@@ -2732,8 +2736,12 @@ app.registerExtension({
                     }
                 }
                 let observedUnits = complete ? workTotal : Math.min(workTotal, completedUnits + (!audioFirstMode || activeSubchunk != null ? 1 : 0));
-                const fallbackRemainingSteps = Math.max(0, totalSteps - currentStep) + Math.max(0, chunkCount - activeChunk - 1) * totalSteps;
-                const fallbackEtaSeconds = Number.isFinite(averageStepMs) ? fallbackRemainingSteps * averageStepMs / 1000 : NaN;
+                const activeLayerFraction = typeof layerFraction !== "undefined" && Number.isFinite(layerFraction) ? layerFraction : 0;
+                const activeLiveStepMs = typeof layerStepMs !== "undefined" && Number.isFinite(layerStepMs) ? layerStepMs : averageStepMs;
+                const activeLayerEta = typeof layerActive !== "undefined" ? layerActive : false;
+                const effectiveStep = totalSteps > 0 ? Math.min(totalSteps, currentStep + activeLayerFraction) : currentStep;
+                const fallbackRemainingSteps = Math.max(0, totalSteps - effectiveStep) + Math.max(0, chunkCount - activeChunk - 1) * totalSteps;
+                const fallbackEtaSeconds = Number.isFinite(activeLiveStepMs) ? fallbackRemainingSteps * activeLiveStepMs / 1000 : NaN;
                 let rateElapsedSeconds = Math.max(0, elapsedSeconds - retrySeconds);
                 if (audioPrepass) {
                     workTotal = chunkCount;
@@ -2742,7 +2750,11 @@ app.registerExtension({
                 } else if (audioFirstMode && audioFirstSeconds != null) {
                     rateElapsedSeconds = Math.max(0, elapsedSeconds - audioFirstSeconds);
                 }
-                const timingEstimate = projectedRenderTiming(elapsedSeconds, observedUnits, workTotal, audioFirstMode ? NaN : fallbackEtaSeconds, rateElapsedSeconds);
+                // Update ETA every layer when layer-major timing is active (or on standalone 1-chunk runs).
+                const useStepLevelEta = !complete && !audioFirstMode && totalSteps > 0 && Number.isFinite(fallbackEtaSeconds) && (activeLayerEta || workTotal <= 1);
+                const timingEstimate = useStepLevelEta
+                    ? { etaSeconds: fallbackEtaSeconds, totalSeconds: Number.isFinite(elapsedSeconds) ? elapsedSeconds + fallbackEtaSeconds : NaN }
+                    : projectedRenderTiming(elapsedSeconds, observedUnits, workTotal, audioFirstMode ? NaN : fallbackEtaSeconds, rateElapsedSeconds);
                 const eta = formatEta(timingEstimate.etaSeconds);
                 const projected = audioPrepass ? "—" : formatEta(timingEstimate.totalSeconds);
                 const metricsLine = `${chunk} · ${resolution} · ${fps} · ${inspecting}S ${displayStep}/${displayTotalSteps || "—"} · ${secondsPerStep} · E ${elapsed} · ${audioPrepass ? "ETA audio" : "ETA"} ${eta} · Est. total ${projected}`;
@@ -2770,7 +2782,7 @@ app.registerExtension({
                     statusProgressFill.style.transform = "translateX(0)";
                     statusProgressFill.style.transition = "width .15s linear";
                     statusProgressFill.style.background = complete ? "#63d38a" : audioStep ? "#e5b94f" : "#65b9ff";
-                    const samplingProgress = totalSteps > 0 ? Math.max(0, Math.min(1, currentStep / totalSteps)) : 0;
+                    const samplingProgress = totalSteps > 0 ? Math.max(0, Math.min(1, effectiveStep / totalSteps)) : 0;
                     statusProgressFill.style.width = `${complete ? 100 : audioStep ? audioProgress * 100 : h3Active ? samplingProgress * 100 : 0}%`;
                     progressHelp = audioStep
                         ? `Audio teacher chunk ${audioStep[1]}/${audioStep[2]}, step ${audioStep[3]}/${audioStep[4]}.`
@@ -2823,6 +2835,8 @@ app.registerExtension({
                 currentStep = 0;
                 totalSteps = data.steps || Math.max(0, sigmas.length - 1);
                 averageStepMs = null;
+                layerStepMs = null;
+                layerFraction = null;
                 previewWidth = null;
                 previewHeight = null;
                 phase = typeof data.phase === "string" ? data.phase : "Preparing sampler";
@@ -2952,6 +2966,13 @@ app.registerExtension({
                     if (typeof data.phase === "string") phase = data.phase;
                     if (Number.isFinite(data.audio_step_ms)) audioStepMs = data.audio_step_ms;
                     else if (!/audio teacher.*step/i.test(phase || "")) audioStepMs = null;
+                    if (Number.isFinite(data.layer_step_ms)) {
+                        layerStepMs = data.layer_step_ms;
+                        if (Number.isFinite(data.layer_fraction)) layerFraction = Math.max(0, Math.min(1, data.layer_fraction));
+                    } else if (!/^layer\s+\d+\s*\/\s*\d+/i.test(phase || "")) {
+                        layerStepMs = null;
+                        layerFraction = null;
+                    }
                     if (data.chunk != null) {
                         if (data.chunk !== activeChunk) activeSubchunk = null;
                         activeChunk = data.chunk;
@@ -3060,6 +3081,8 @@ app.registerExtension({
                     currentStep = 0;
                     totalSteps = data.steps || Math.max(0, sigmas.length - 1);
                     averageStepMs = null;
+                    layerStepMs = null;
+                    layerFraction = null;
                     setSourceFps(data.fps);
                     renderStatus();
                     renderTransport();
@@ -3073,6 +3096,8 @@ app.registerExtension({
                     if (elapsedTimer != null) clearInterval(elapsedTimer);
                     elapsedTimer = null;
                     complete = true;
+                    layerStepMs = null;
+                    layerFraction = null;
                     phase = "Complete";
                     renderStatus();
                     renderTransport();
@@ -3088,6 +3113,7 @@ app.registerExtension({
                     deltas[currentStep - 1] = data.delta;
                     stepTimes[currentStep - 1] = data.step_ms;
                     averageStepMs = data.avg_step_ms;
+                    layerFraction = 0;
                     setSourceFps(data.fps);
                     renderStatus();
                     redrawGraphs();
