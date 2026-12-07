@@ -7578,6 +7578,15 @@ Changes:
 - `web/unlimited_preview.js`: consumed `layer_step_ms` and `layer_fraction` from `phase` events so `s/step`, `ETA`, `Est. total`, and the progress bar update live on every single layer and compute accurate remaining time on standalone 1-chunk runs.
 - `tests/test_layer_major_h3.py`: extended preview hook tests to assert `s/L`, `NL ETA`, `layer_step_ms`/`layer_fraction`/`layer_eta_ms`, and CFG=2 auto-detection.
 
+## 2026-12-06 — Speed & VRAM upgrades for `HREndlessChunkPerLayerPatch` (sliding-window KV eviction + reusable pinned async pool + SageAttention LSE hook)
+
+Changes:
+- `python/layer_major_h3.py`:
+  - Added `_PinnedKVPool` (reusable pinned host buffers allocated once per forward and reused across all DiT layers) + dedicated CUDA H2D prefetch stream double-buffering in `_streamed_exact_attention()`, eliminating per-layer `cudaHostAlloc` churn and overlapping PCIe transfer with FlashAttention compute.
+  - Added `_run_window_evicting_block()` for `attention_scope="window"`, lazily projecting up to `v_pos + window_chunks`, folding hot GPU K/V directly into online-softmax prefix attention, and immediately evicting `v_pos - window_chunks` so live video KV never exceeds `2 * window_chunks + 1` chunks. Updated `_resolve_storage_modes()` so `kv_storage="auto"` sizes to the evicted window footprint.
+  - Added optional `_get_sage_lse_kernel()` auto-detection in `_sdpa_with_lse()` (calibrates log2 vs natural-log LSE once when `sageattention` is installed; falls back cleanly to FlashAttention/SDPA when absent).
+- `tests/test_layer_major_h3.py`: added `test_sliding_window_eviction_and_pinned_async_pool` verifying exact equivalence against naive window attention on both GPU and CPU-streamed pinned-pool paths, `<= 2W+1` live video KV cap, and zero pool slot growth across layers.
+
 
 
 

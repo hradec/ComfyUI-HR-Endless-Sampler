@@ -6,6 +6,8 @@ patch so any ComfyUI sampler, sigma schedule, LoRA, or Ref2VA conditioning runs
 unchanged with zero prompt slicing or overlap stitching.
 """
 
+import importlib.util
+import inspect
 import logging
 import math
 import time
@@ -27,6 +29,34 @@ _WRAPPER_KEY = "hr_endless_chunk_per_layer_patch"
 _PREVIEW_BRIDGE_KEY = "hr_endless_chunk_per_layer_preview"
 _PREVIEW_WRAPPER_KEY = "hr_endless_sampler_preview"
 _LAYER_TIMING_WINDOW = 8
+_SAGE_LSE_FN = None
+_SAGE_LSE_SCALE = 1.0
+_SAGE_PROBED = False
+
+
+def _get_sage_lse_kernel(device):
+    """Detect optional sageattention.sageattn(..., return_lse=True) once and calibrate its LSE log base."""
+    global _SAGE_LSE_FN, _SAGE_LSE_SCALE, _SAGE_PROBED
+    if _SAGE_PROBED:
+        return _SAGE_LSE_FN, _SAGE_LSE_SCALE
+    _SAGE_PROBED = True
+    if device.type != "cuda" or importlib.util.find_spec("sageattention") is None:
+        return None, 1.0
+    import sageattention
+    fn = getattr(sageattention, "sageattn", None)
+    if fn is None or "return_lse" not in inspect.signature(fn).parameters:
+        return None, 1.0
+    # Calibrate whether this SageAttention build returns natural log or log2 LSE on identical zero Q/K.
+    probe_q = torch.zeros((1, 1, 16, 64), dtype=torch.float16, device=device)
+    probe_k = torch.zeros((1, 1, 16, 64), dtype=torch.float16, device=device)
+    probe_v = torch.ones((1, 1, 16, 64), dtype=torch.float16, device=device)
+    _, probe_lse = fn(probe_q, probe_k, probe_v, tensor_layout="HND", is_causal=False, return_lse=True)
+    lse_val = float(probe_lse.reshape(-1)[0].item())
+    scale = math.log(2.0) if abs(lse_val - math.log2(16.0)) < abs(lse_val - math.log(16.0)) else 1.0
+    _SAGE_LSE_FN = fn
+    _SAGE_LSE_SCALE = scale
+    logging.info("HR Endless Chunk per Layer Patch: SageAttention LSE active (scale=%.4f)", scale)
+    return _SAGE_LSE_FN, _SAGE_LSE_SCALE
 
 
 def _format_duration_seconds(seconds):
@@ -148,12 +178,17 @@ def _apply_split_half_rope(x, rope_freqs, rot_dim):
 
 
 def _sdpa_with_lse(q, k, v):
-    """Run exact SDPA returning (output [1, H, Sq, D] fp32, logsumexp [1, H, Sq] fp32)."""
+    """Run exact SDPA (or SageAttention when installed) returning (output [1, H, Sq, D] fp32, natural-log lse [1, H, Sq] fp32)."""
     if q.is_cuda:
-        # FlashAttention natively returns exact (out, lse) for fp16/bf16; efficient attention handles fp32 too.
-        if q.dtype in (torch.float16, torch.bfloat16) and hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention"):
-            out, lse = torch.ops.aten._scaled_dot_product_flash_attention(q, k, v)[:2]
-            return out.to(torch.float32), lse.to(torch.float32)
+        if q.dtype in (torch.float16, torch.bfloat16):
+            sage_fn, sage_scale = _get_sage_lse_kernel(q.device)
+            if sage_fn is not None:
+                out, lse = sage_fn(q, k, v, tensor_layout="HND", is_causal=False, return_lse=True)
+                return out.to(torch.float32), lse.to(torch.float32) * sage_scale
+            # FlashAttention natively returns exact (out, lse) for fp16/bf16; efficient attention handles fp32 too.
+            if hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention"):
+                out, lse = torch.ops.aten._scaled_dot_product_flash_attention(q, k, v)[:2]
+                return out.to(torch.float32), lse.to(torch.float32)
         if hasattr(torch.ops.aten, "_scaled_dot_product_efficient_attention"):
             out, lse = torch.ops.aten._scaled_dot_product_efficient_attention(q, k, v, None, True)[:2]
             return out.to(torch.float32), lse.to(torch.float32)
@@ -166,25 +201,81 @@ def _sdpa_with_lse(q, k, v):
     return out, lse
 
 
-def _streamed_exact_attention(q_gpu, k_chunks, v_chunks, kv_indices, device, out_dtype):
-    """Exact online-softmax FlashAttention across streamed K/V chunks with O(1 chunk) VRAM."""
+def _merge_lse(acc_out, acc_lse, o_j, lse_j):
+    """Exact numerically stable online-softmax log-sum-exp merge across disjoint K/V blocks."""
+    if acc_out is None:
+        return o_j, lse_j
+    new_lse = torch.logaddexp(acc_lse, lse_j)
+    w_old = torch.exp(acc_lse - new_lse).unsqueeze(-1)
+    w_new = torch.exp(lse_j - new_lse).unsqueeze(-1)
+    return acc_out * w_old + o_j * w_new, new_lse
+
+
+class _PinnedKVPool:
+    """Reusable pinned CPU buffers + dedicated CUDA copy stream shared across all DiT layers of one forward."""
+
+    def __init__(self, device, dtype, heads, head_dim):
+        """Initialize an empty pinned-memory pool and optional CUDA H2D prefetch stream."""
+        self.device = device
+        self.dtype = dtype
+        self.heads = heads
+        self.head_dim = head_dim
+        self.pin_cpu = device.type == "cuda"
+        self.prefetch_stream = torch.cuda.Stream(device=device) if self.pin_cpu else None
+        self._slots = {}
+
+    def store(self, slot_key, gpu_tensor):
+        """Copy a [1, H, L, D] GPU tensor into a reusable pinned CPU slot (reallocating only if larger)."""
+        seq_len = gpu_tensor.shape[2]
+        buf = self._slots.get(slot_key)
+        if buf is None or buf.shape[2] < seq_len or buf.dtype != gpu_tensor.dtype:
+            buf = torch.empty((1, self.heads, seq_len, self.head_dim), dtype=gpu_tensor.dtype, device="cpu", pin_memory=self.pin_cpu)
+            self._slots[slot_key] = buf
+        view = buf[:, :, :seq_len, :]
+        view.copy_(gpu_tensor, non_blocking=False)
+        return view
+
+    def clear(self):
+        """Release all pinned host allocations and stream references."""
+        self._slots.clear()
+        self.prefetch_stream = None
+
+
+def _streamed_exact_attention(q_gpu, k_chunks, v_chunks, kv_indices, device, out_dtype, prefetch_stream=None):
+    """Exact online-softmax FlashAttention across streamed K/V chunks with optional CUDA-stream double buffering."""
     acc_out = None
     acc_lse = None
-    for j in kv_indices:
-        k_j = k_chunks[j].to(device, non_blocking=True)
-        v_j = v_chunks[j].to(device, non_blocking=True)
-        o_j, lse_j = _sdpa_with_lse(q_gpu, k_j, v_j)
-        del k_j, v_j
-        if acc_out is None:
-            acc_out = o_j
-            acc_lse = lse_j
-        else:
-            # Exact numerically stable log-sum-exp merge across disjoint K/V blocks.
-            new_lse = torch.logaddexp(acc_lse, lse_j)
-            w_old = torch.exp(acc_lse - new_lse).unsqueeze(-1)
-            w_new = torch.exp(lse_j - new_lse).unsqueeze(-1)
-            acc_out = acc_out * w_old + o_j * w_new
-            acc_lse = new_lse
+    use_async = prefetch_stream is not None and device.type == "cuda" and len(kv_indices) > 1
+    if use_async:
+        compute_stream = torch.cuda.current_stream(device)
+        # Prime the first K/V pair on the dedicated H2D copy stream.
+        with torch.cuda.stream(prefetch_stream):
+            first_j = kv_indices[0]
+            k_cur = k_chunks[first_j].to(device, non_blocking=True)
+            v_cur = v_chunks[first_j].to(device, non_blocking=True)
+        for pos, j in enumerate(kv_indices):
+            compute_stream.wait_stream(prefetch_stream)
+            k_cur.record_stream(compute_stream)
+            v_cur.record_stream(compute_stream)
+            k_next = None
+            v_next = None
+            if pos + 1 < len(kv_indices):
+                # Overlap next chunk's PCIe transfer with current chunk's attention compute.
+                nxt_j = kv_indices[pos + 1]
+                with torch.cuda.stream(prefetch_stream):
+                    k_next = k_chunks[nxt_j].to(device, non_blocking=True)
+                    v_next = v_chunks[nxt_j].to(device, non_blocking=True)
+            o_j, lse_j = _sdpa_with_lse(q_gpu, k_cur, v_cur)
+            del k_cur, v_cur
+            acc_out, acc_lse = _merge_lse(acc_out, acc_lse, o_j, lse_j)
+            k_cur, v_cur = k_next, v_next
+    else:
+        for j in kv_indices:
+            k_j = k_chunks[j].to(device, non_blocking=True)
+            v_j = v_chunks[j].to(device, non_blocking=True)
+            o_j, lse_j = _sdpa_with_lse(q_gpu, k_j, v_j)
+            del k_j, v_j
+            acc_out, acc_lse = _merge_lse(acc_out, acc_lse, o_j, lse_j)
     # [1, H, Sq, D] -> [Sq, H * D]
     return acc_out.to(out_dtype).squeeze(0).transpose(0, 1).contiguous().reshape(q_gpu.shape[2], -1)
 
@@ -203,13 +294,20 @@ def _select_kv_indices(chunk_idx, prefix_indices, video_indices, attention_scope
     return list(prefix_indices) + [video_indices[k] for k in range(lo, hi)]
 
 
-def _resolve_storage_modes(kv_storage, offload_hidden, layout, model, dtype, device):
-    """Resolve 'auto' storage choices against live free VRAM without imposing any hard caps."""
+def _resolve_storage_modes(kv_storage, offload_hidden, layout, model, dtype, device, chunks=None, prefix_indices=None, video_indices=None, attention_scope="full", window_chunks=1):
+    """Resolve 'auto' storage choices against live free VRAM (window scope sizes KV to evicted window)."""
     elem_bytes = torch.empty((), dtype=dtype).element_size()
     hidden_bytes = layout.seq_len * model.hidden_size * elem_bytes
     inner = model.blocks[0].attn.heads * model.blocks[0].attn.head_dim
-    # Single-layer Q + K + V buffer footprint.
-    kv_bytes = layout.seq_len * inner * elem_bytes * 3
+    # Under sliding-window eviction, at most prefix + (2*W + 1) video chunks occupy KV at once.
+    active_kv_tokens = layout.seq_len
+    if attention_scope == "window" and chunks is not None and video_indices:
+        prefix_tokens = sum(chunks[p][1] - chunks[p][0] for p in (prefix_indices or ()))
+        max_vid_chunk = max(chunks[v][1] - chunks[v][0] for v in video_indices)
+        win_slots = min(len(video_indices), 2 * max(0, int(window_chunks)) + 1)
+        active_kv_tokens = min(layout.seq_len, prefix_tokens + win_slots * max_vid_chunk)
+    # Single-layer Q + K + V buffer footprint (scaled to active evicted window when scope == 'window').
+    kv_bytes = active_kv_tokens * inner * elem_bytes * 3
     free_vram = comfy.model_management.get_free_memory(device) if device.type == "cuda" else 0
     if offload_hidden == "auto":
         hidden_on_cpu = device.type == "cuda" and (free_vram < hidden_bytes + _AUTO_VRAM_HEADROOM_BYTES)
@@ -217,7 +315,7 @@ def _resolve_storage_modes(kv_storage, offload_hidden, layout, model, dtype, dev
         hidden_on_cpu = offload_hidden == "cpu"
     remaining_vram = free_vram - (0 if hidden_on_cpu else hidden_bytes)
     if kv_storage == "auto":
-        # GPU fast path concatenates full K/V once (~1.5x peak of Q+K+V); otherwise stream from pinned CPU RAM.
+        # GPU fast path concatenates active K/V once (~1.5x peak); otherwise stream from pinned CPU pool.
         kv_on_cpu = device.type == "cuda" and (remaining_vram < int(kv_bytes * 1.5) + _AUTO_VRAM_HEADROOM_BYTES)
     else:
         kv_on_cpu = kv_storage == "cpu"
@@ -316,43 +414,170 @@ def _final_layer_chunked(final_layer, h, t_emb, video_seg, audio_seg, sigma, sam
     return outputs
 
 
-def _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, attention_scope, window_chunks, kv_on_cpu, device, dtype, transformer_options):
-    """Run one MiniMax H3 DiTBlock layer-major across all chunks, dropping its KV cache on return."""
-    shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = block.adaln_proj(t_emb)
+def _project_chunk_qkv(block, h, s, e, shift_msa, scale_msa, mod_segments, layout, model, device, dtype):
+    """Project one token span [s:e] through norm1 + AdaLN + qkv_proj + RoPE into contiguous [1, H, L, D]."""
     heads = block.attn.heads
     head_dim = block.attn.head_dim
     inner = heads * head_dim
-    pin_cpu = kv_on_cpu and device.type == "cuda"
+    x_c = h[s:e].to(device, non_blocking=True)
+    segs_c = _slice_mod_segments(mod_segments, s, e)
+    h_norm = h3_model._mod_scale_shift(block.norm1(x_c), shift_msa, scale_msa, segs_c)
+    del x_c
+    q, k, v = block.attn.qkv_proj(h_norm).split(inner, dim=-1)
+    del h_norm
+    rope_c = h3_model.rope_rotation_table(model.rope_freqs(layout.position_ids[s:e], device), dtype)
+    q, k = _apply_rms_and_rope_inplace(q, k, rope_c, block.attn, device)
+    del rope_c
+    v = v.view(e - s, heads, head_dim)
+    q_t = q.transpose(0, 1).unsqueeze(0).contiguous()
+    k_t = k.transpose(0, 1).unsqueeze(0).contiguous()
+    v_t = v.transpose(0, 1).unsqueeze(0).contiguous()
+    del q, k, v
+    return q_t, k_t, v_t
+
+
+def _finish_chunk_ffn(block, h, s, e, attn_out, gate_msa, shift_mlp, scale_mlp, gate_mlp, mod_segments, device):
+    """Apply attention out_proj + residual + norm2 + MLP + residual to chunk [s:e] and write back to h."""
+    segs_c = _slice_mod_segments(mod_segments, s, e)
+    x_c = h[s:e].to(device, non_blocking=True)
+    if x_c.data_ptr() == h.data_ptr() or x_c.device == h.device:
+        x_c = x_c.clone()
+    x_c = h3_model._mod_gate(x_c, gate_msa, block.attn.out_proj(attn_out), segs_c)
+    del attn_out
+    h2_c = h3_model._mod_scale_shift(block.norm2(x_c), shift_mlp, scale_mlp, segs_c)
+    x_c = h3_model._mod_gate(x_c, gate_mlp, block.mlp(h2_c), segs_c)
+    del h2_c
+    h[s:e].copy_(x_c)
+    del x_c
+
+
+def _run_window_evicting_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, window_chunks, kv_on_cpu, device, dtype, transformer_options, kv_pool=None, peak_live_tracker=None):
+    """Run one DiTBlock with sliding-window KV eviction: caps live video KV to <= 2*window_chunks+1 chunks."""
+    shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = block.adaln_proj(t_emb)
+    heads = block.attn.heads
+    radius = max(0, int(window_chunks))
+    ring_size = 2 * radius + 1
+    prefetch_stream = kv_pool.prefetch_stream if (kv_on_cpu and kv_pool is not None) else None
+
+    # Step 1: Project prefix chunks once, keep their K/V for the layer, and start online-softmax prefix LSE.
+    prefix_q = {}
+    prefix_k = {}
+    prefix_v = {}
+    prefix_acc = {}
+    for p in prefix_indices:
+        s_p, e_p = chunks[p]
+        q_t, k_t, v_t = _project_chunk_qkv(block, h, s_p, e_p, shift_msa, scale_msa, mod_segments, layout, model, device, dtype)
+        prefix_q[p] = q_t
+        if kv_on_cpu and kv_pool is not None:
+            prefix_k[p] = kv_pool.store(("pk", p), k_t)
+            prefix_v[p] = kv_pool.store(("pv", p), v_t)
+            del k_t, v_t
+        else:
+            prefix_k[p] = k_t
+            prefix_v[p] = v_t
+        prefix_acc[p] = (None, None)
+    for p in prefix_indices:
+        for p2 in prefix_indices:
+            k_p2 = prefix_k[p2].to(device, non_blocking=True)
+            v_p2 = prefix_v[p2].to(device, non_blocking=True)
+            o_j, lse_j = _sdpa_with_lse(prefix_q[p], k_p2, v_p2)
+            del k_p2, v_p2
+            prefix_acc[p] = _merge_lse(prefix_acc[p][0], prefix_acc[p][1], o_j, lse_j)
+
+    # Step 2: Slide over video chunks, projecting up to v_pos+W lazily and evicting v_pos-W immediately.
+    win_q = {}
+    win_k = {}
+    win_v = {}
+    num_vid = len(video_indices)
+    next_to_project = 0
+    for v_pos in range(num_vid):
+        hi_pos = min(num_vid - 1, v_pos + radius)
+        while next_to_project <= hi_pos:
+            c_idx = video_indices[next_to_project]
+            s_c, e_c = chunks[c_idx]
+            q_t, k_t, v_t = _project_chunk_qkv(block, h, s_c, e_c, shift_msa, scale_msa, mod_segments, layout, model, device, dtype)
+            # Fold hot GPU (k_t, v_t) into every prefix chunk before offloading/evicting — zero extra PCIe copies.
+            for p in prefix_indices:
+                o_j, lse_j = _sdpa_with_lse(prefix_q[p], k_t, v_t)
+                prefix_acc[p] = _merge_lse(prefix_acc[p][0], prefix_acc[p][1], o_j, lse_j)
+            slot = next_to_project % ring_size
+            if kv_on_cpu and kv_pool is not None:
+                win_q[next_to_project] = kv_pool.store(("wq", slot), q_t)
+                win_k[next_to_project] = kv_pool.store(("wk", slot), k_t)
+                win_v[next_to_project] = kv_pool.store(("wv", slot), v_t)
+                del q_t, k_t, v_t
+            else:
+                win_q[next_to_project] = q_t
+                win_k[next_to_project] = k_t
+                win_v[next_to_project] = v_t
+            if peak_live_tracker is not None:
+                peak_live_tracker[0] = max(peak_live_tracker[0], len(win_k))
+            next_to_project += 1
+
+        # Attend active video chunk over prefix + live window [v_pos-W .. v_pos+W].
+        lo_pos = max(0, v_pos - radius)
+        c_idx = video_indices[v_pos]
+        s_v, e_v = chunks[c_idx]
+        q_gpu = win_q.pop(v_pos).to(device, non_blocking=True)
+        if not kv_on_cpu:
+            k_list = [prefix_k[p] for p in prefix_indices] + [win_k[k_pos] for k_pos in range(lo_pos, hi_pos + 1)]
+            v_list = [prefix_v[p] for p in prefix_indices] + [win_v[k_pos] for k_pos in range(lo_pos, hi_pos + 1)]
+            k_sel = torch.cat(k_list, dim=2)
+            v_sel = torch.cat(v_list, dim=2)
+            attn_out = optimized_attention(AttentionTensorContainer(q_gpu), AttentionTensorContainer(k_sel), AttentionTensorContainer(v_sel), heads, preferred_attention=block.attn.comfy_attention, mask=None, skip_reshape=True, transformer_options=transformer_options).squeeze(0)
+            del k_sel, v_sel
+        else:
+            k_list = [prefix_k[p] for p in prefix_indices] + [win_k[k_pos] for k_pos in range(lo_pos, hi_pos + 1)]
+            v_list = [prefix_v[p] for p in prefix_indices] + [win_v[k_pos] for k_pos in range(lo_pos, hi_pos + 1)]
+            attn_out = _streamed_exact_attention(q_gpu, k_list, v_list, list(range(len(k_list))), device, dtype, prefetch_stream=prefetch_stream)
+        del q_gpu
+        _finish_chunk_ffn(block, h, s_v, e_v, attn_out, gate_msa, shift_mlp, scale_mlp, gate_mlp, mod_segments, device)
+
+        # Evict oldest video KV chunk once no future query chunk can attend to it.
+        evict_pos = v_pos - radius
+        if evict_pos >= 0:
+            win_k.pop(evict_pos, None)
+            win_v.pop(evict_pos, None)
+
+    # Step 3: Finalize prefix chunks from their exact online-softmax LSE over all prefix + video chunks.
+    for p in prefix_indices:
+        s_p, e_p = chunks[p]
+        acc_out, _ = prefix_acc[p]
+        attn_out = acc_out.to(dtype).squeeze(0).transpose(0, 1).contiguous().reshape(e_p - s_p, -1)
+        _finish_chunk_ffn(block, h, s_p, e_p, attn_out, gate_msa, shift_mlp, scale_mlp, gate_mlp, mod_segments, device)
+    del prefix_q, prefix_k, prefix_v, prefix_acc, win_q, win_k, win_v
+    return h
+
+
+def _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, attention_scope, window_chunks, kv_on_cpu, device, dtype, transformer_options, kv_pool=None, peak_live_tracker=None):
+    """Run one MiniMax H3 DiTBlock layer-major across all chunks, dropping its KV cache on return."""
+    if attention_scope == "window" and video_indices:
+        return _run_window_evicting_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, window_chunks, kv_on_cpu, device, dtype, transformer_options, kv_pool=kv_pool, peak_live_tracker=peak_live_tracker)
+    shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = block.adaln_proj(t_emb)
+    heads = block.attn.heads
+    prefetch_stream = kv_pool.prefetch_stream if (kv_on_cpu and kv_pool is not None) else None
     q_chunks = []
     k_chunks = []
     v_chunks = []
     # Pass 1: chunked norm1 + AdaLN + QKV + RoPE -> retain Q/K/V for this single layer only.
-    for s, e in chunks:
-        x_c = h[s:e].to(device, non_blocking=True)
-        segs_c = _slice_mod_segments(mod_segments, s, e)
-        h_norm = h3_model._mod_scale_shift(block.norm1(x_c), shift_msa, scale_msa, segs_c)
-        del x_c
-        q, k, v = block.attn.qkv_proj(h_norm).split(inner, dim=-1)
-        del h_norm
-        rope_c = h3_model.rope_rotation_table(model.rope_freqs(layout.position_ids[s:e], device), dtype)
-        q, k = _apply_rms_and_rope_inplace(q, k, rope_c, block.attn, device)
-        del rope_c
-        v = v.view(e - s, heads, head_dim)
-        # Store [1, H, chunk_len, D] contiguous so GPU optimized_attention and FlashAttention consume directly.
-        q_t = q.transpose(0, 1).unsqueeze(0).contiguous()
-        k_t = k.transpose(0, 1).unsqueeze(0).contiguous()
-        v_t = v.transpose(0, 1).unsqueeze(0).contiguous()
-        del q, k, v
+    for idx, (s, e) in enumerate(chunks):
+        q_t, k_t, v_t = _project_chunk_qkv(block, h, s, e, shift_msa, scale_msa, mod_segments, layout, model, device, dtype)
         if kv_on_cpu:
-            q_cpu = torch.empty(q_t.shape, dtype=q_t.dtype, device="cpu", pin_memory=pin_cpu)
-            k_cpu = torch.empty(k_t.shape, dtype=k_t.dtype, device="cpu", pin_memory=pin_cpu)
-            v_cpu = torch.empty(v_t.shape, dtype=v_t.dtype, device="cpu", pin_memory=pin_cpu)
-            q_cpu.copy_(q_t, non_blocking=False)
-            k_cpu.copy_(k_t, non_blocking=False)
-            v_cpu.copy_(v_t, non_blocking=False)
-            q_chunks.append(q_cpu)
-            k_chunks.append(k_cpu)
-            v_chunks.append(v_cpu)
+            if kv_pool is not None:
+                q_chunks.append(kv_pool.store(("fq", idx), q_t))
+                k_chunks.append(kv_pool.store(("fk", idx), k_t))
+                v_chunks.append(kv_pool.store(("fv", idx), v_t))
+            else:
+                pin_cpu = device.type == "cuda"
+                q_cpu = torch.empty(q_t.shape, dtype=q_t.dtype, device="cpu", pin_memory=pin_cpu)
+                k_cpu = torch.empty(k_t.shape, dtype=k_t.dtype, device="cpu", pin_memory=pin_cpu)
+                v_cpu = torch.empty(v_t.shape, dtype=v_t.dtype, device="cpu", pin_memory=pin_cpu)
+                q_cpu.copy_(q_t, non_blocking=False)
+                k_cpu.copy_(k_t, non_blocking=False)
+                v_cpu.copy_(v_t, non_blocking=False)
+                q_chunks.append(q_cpu)
+                k_chunks.append(k_cpu)
+                v_chunks.append(v_cpu)
             del q_t, k_t, v_t
         else:
             q_chunks.append(q_t)
@@ -362,43 +587,24 @@ def _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, pre
     # For GPU full attention, concatenate K and V once and drop per-chunk K/V immediately.
     k_all_gpu = None
     v_all_gpu = None
-    if not kv_on_cpu and attention_scope == "full":
+    if not kv_on_cpu:
         k_all_gpu = torch.cat(k_chunks, dim=2)
         v_all_gpu = torch.cat(v_chunks, dim=2)
         k_chunks.clear()
         v_chunks.clear()
 
-    # Pass 2: chunked attention (exact full or bidirectional window) + out_proj + chunked MLP -> update h[s:e].
+    # Pass 2: chunked exact full attention + out_proj + chunked MLP -> update h[s:e].
+    all_indices = list(range(len(chunks)))
     for idx, (s, e) in enumerate(chunks):
         q_gpu = q_chunks[idx].to(device, non_blocking=True)
         q_chunks[idx] = None
         if not kv_on_cpu:
-            if attention_scope == "full":
-                k_sel = k_all_gpu
-                v_sel = v_all_gpu
-            else:
-                kv_indices = _select_kv_indices(idx, prefix_indices, video_indices, attention_scope, window_chunks)
-                k_sel = torch.cat([k_chunks[j] for j in kv_indices], dim=2)
-                v_sel = torch.cat([v_chunks[j] for j in kv_indices], dim=2)
             # Delegate to ComfyUI's native optimized_attention (SageAttention / FlashAttention / SDPA).
-            attn_out = optimized_attention(AttentionTensorContainer(q_gpu), AttentionTensorContainer(k_sel), AttentionTensorContainer(v_sel), heads, preferred_attention=block.attn.comfy_attention, mask=None, skip_reshape=True, transformer_options=transformer_options).squeeze(0)
-            if attention_scope != "full":
-                del k_sel, v_sel
+            attn_out = optimized_attention(AttentionTensorContainer(q_gpu), AttentionTensorContainer(k_all_gpu), AttentionTensorContainer(v_all_gpu), heads, preferred_attention=block.attn.comfy_attention, mask=None, skip_reshape=True, transformer_options=transformer_options).squeeze(0)
         else:
-            kv_indices = _select_kv_indices(idx, prefix_indices, video_indices, attention_scope, window_chunks)
-            attn_out = _streamed_exact_attention(q_gpu, k_chunks, v_chunks, kv_indices, device, dtype)
+            attn_out = _streamed_exact_attention(q_gpu, k_chunks, v_chunks, all_indices, device, dtype, prefetch_stream=prefetch_stream)
         del q_gpu
-        segs_c = _slice_mod_segments(mod_segments, s, e)
-        x_c = h[s:e].to(device, non_blocking=True)
-        if x_c.data_ptr() == h.data_ptr() or x_c.device == h.device:
-            x_c = x_c.clone()
-        x_c = h3_model._mod_gate(x_c, gate_msa, block.attn.out_proj(attn_out), segs_c)
-        del attn_out
-        h2_c = h3_model._mod_scale_shift(block.norm2(x_c), shift_mlp, scale_mlp, segs_c)
-        x_c = h3_model._mod_gate(x_c, gate_mlp, block.mlp(h2_c), segs_c)
-        del h2_c
-        h[s:e].copy_(x_c)
-        del x_c
+        _finish_chunk_ffn(block, h, s, e, attn_out, gate_msa, shift_mlp, scale_mlp, gate_mlp, mod_segments, device)
 
     # Explicitly drop this layer's KV buffers before moving to the next layer.
     del q_chunks, k_chunks, v_chunks, k_all_gpu, v_all_gpu
@@ -544,13 +750,16 @@ class LayerMajorH3Wrapper:
 
         chunks, prefix_indices, video_indices = _build_token_chunks(layout, latent_t, lat_h, lat_w, self.chunk_frames)
         chunk_tokens = max((e - s for s, e in chunks), default=layout.seq_len)
-        kv_on_cpu, hidden_on_cpu = _resolve_storage_modes(self.kv_storage, self.offload_hidden, layout, model, dtype, device)
+        kv_on_cpu, hidden_on_cpu = _resolve_storage_modes(self.kv_storage, self.offload_hidden, layout, model, dtype, device, chunks=chunks, prefix_indices=prefix_indices, video_indices=video_indices, attention_scope=self.attention_scope, window_chunks=self.window_chunks)
         if not self._logged_once:
             self._logged_once = True
             logging.info("HR Endless Chunk per Layer Patch: seq_len=%d, chunks=%d (%d prefix + %d video), chunk_frames=%d, scope=%s (window=%d), kv=%s, hidden=%s", layout.seq_len, len(chunks), len(prefix_indices), len(video_indices), self.chunk_frames, self.attention_scope, self.window_chunks, "cpu-stream" if kv_on_cpu else "gpu", "cpu" if hidden_on_cpu else "gpu")
 
         h = _embed_and_pack_chunked(model, video_x, audio_x, context, layout, payload, transformer_options, chunk_tokens, hidden_on_cpu)
         t_emb = model._time_embedding(unique_t, device, dtype)
+
+        # Reuse one pinned CPU KV buffer pool + CUDA H2D prefetch stream across all DiT layers of this forward.
+        kv_pool = _PinnedKVPool(device, dtype, model.blocks[0].attn.heads, model.blocks[0].attn.head_dim) if (kv_on_cpu and len(model.blocks) > 0) else None
 
         # Preserve ComfyUI's native per-block async prefetch queue across all DiT layers.
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(model.blocks), device, transformer_options)
@@ -574,7 +783,7 @@ class LayerMajorH3Wrapper:
             layer_t0 = time.perf_counter()
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
             transformer_options["block_index"] = i
-            h = _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, self.attention_scope, self.window_chunks, kv_on_cpu, device, dtype, transformer_options)
+            h = _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, self.attention_scope, self.window_chunks, kv_on_cpu, device, dtype, transformer_options, kv_pool=kv_pool)
             if self._active_preview_wrappers:
                 # Record completed block duration and stream live 50-layer pass ETA + sub-step ETA to preview UI.
                 layer_ms = (time.perf_counter() - layer_t0) * 1000.0
@@ -591,6 +800,8 @@ class LayerMajorH3Wrapper:
                 layer_label = f"Layer {next_layer}/{total_layers}{pass_tag} · {len(video_indices)} chunks ({kv_label}) · {avg_ms / 1000.0:.2f}s/L · {total_layers}L ETA {_format_duration_seconds(pass_eta_ms / 1000.0)}"
                 self._emit_preview_phase(layer_label, layer_step_ms=est_step_ms, layer_fraction=step_frac, layer_eta_ms=pass_eta_ms)
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+        if kv_pool is not None:
+            kv_pool.clear()
 
         va, vb, _ = next(s for s in layout.segments if s[2] == "video")
         aa, ab, _ = next(s for s in layout.segments if s[2] == "audio")

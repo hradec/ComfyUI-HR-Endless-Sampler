@@ -293,6 +293,61 @@ class LayerMajorH3Test(unittest.TestCase):
         finally:
             preview_mod._send = original_send
 
+    def test_sliding_window_eviction_and_pinned_async_pool(self):
+        """Sliding-window KV eviction caps live video KV to <= 2W+1 and matches naive window attention on GPU and CPU-streamed paths."""
+        lm = _load_module()
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        torch.manual_seed(11)
+        model = _tiny_h3_model(device, dtype)
+        # 12 latent video frames -> 6 video chunks of 2 latent frames (chunk_frames=5 -> latent chunk=2) + 1 prefix chunk.
+        video_x = torch.randn((1, 48, 12, 4, 4), device=device, dtype=dtype)
+        audio_x = torch.randn((1, 16, 12), device=device, dtype=dtype)
+        context = torch.randn((1, 5, 128), device=device, dtype=dtype)
+        layout = h3_model.PackedLayout(5, 12, 4, 4, 12)
+        chunks, prefix_indices, video_indices = lm._build_token_chunks(layout, 12, 4, 4, chunk_frames=5)
+        self.assertGreaterEqual(len(video_indices), 5)
+
+        t_emb = model._time_embedding([0.5], device, dtype)
+        mod_segments = [(a, b, h3_model.SEG_TAG[kind]) for a, b, kind in layout.segments]
+        h_init = torch.randn((layout.seq_len, model.hidden_size), device=device, dtype=dtype)
+
+        # Build exact naive window reference over all chunks (no eviction) for block 0.
+        block = model.blocks[0]
+        with torch.inference_mode():
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = block.adaln_proj(t_emb)
+            qs, ks, vs = [], [], []
+            for s, e in chunks:
+                q_t, k_t, v_t = lm._project_chunk_qkv(block, h_init, s, e, shift_msa, scale_msa, mod_segments, layout, model, device, dtype)
+                qs.append(q_t)
+                ks.append(k_t)
+                vs.append(v_t)
+            h_ref = h_init.clone()
+            for idx, (s, e) in enumerate(chunks):
+                kv_indices = lm._select_kv_indices(idx, prefix_indices, video_indices, "window", window_chunks=1)
+                attn_out = lm._streamed_exact_attention(qs[idx], ks, vs, kv_indices, device, dtype)
+                lm._finish_chunk_ffn(block, h_ref, s, e, attn_out, gate_msa, shift_mlp, scale_mlp, gate_mlp, mod_segments, device)
+
+            # Evicting GPU path: live video KV count must never exceed 2*1 + 1 = 3.
+            peak_gpu = [0]
+            h_evict_gpu = lm._run_chunked_block(block, h_init.clone(), t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, "window", 1, False, device, dtype, {}, kv_pool=None, peak_live_tracker=peak_gpu)
+            self.assertLessEqual(peak_gpu[0], 3)
+
+            # Evicting CPU-streamed path with reusable _PinnedKVPool + CUDA prefetch stream.
+            kv_pool = lm._PinnedKVPool(device, dtype, block.attn.heads, block.attn.head_dim)
+            peak_cpu = [0]
+            h_evict_cpu = lm._run_chunked_block(block, h_init.clone(), t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, "window", 1, True, device, dtype, {}, kv_pool=kv_pool, peak_live_tracker=peak_cpu)
+            self.assertLessEqual(peak_cpu[0], 3)
+            # Reusing the same pinned pool across a second layer must keep identical slot count (zero reallocation churn).
+            slots_after_l0 = len(kv_pool._slots)
+            lm._run_chunked_block(model.blocks[1], h_evict_cpu.clone(), t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, "window", 1, True, device, dtype, {}, kv_pool=kv_pool)
+            self.assertEqual(len(kv_pool._slots), slots_after_l0)
+            kv_pool.clear()
+
+        tol = 2e-2 if dtype == torch.bfloat16 else 1e-4
+        self.assertLess((h_evict_gpu - h_ref).abs().max().item(), tol)
+        self.assertLess((h_evict_cpu - h_ref).abs().max().item(), tol)
+
 
 if __name__ == "__main__":
     unittest.main()
