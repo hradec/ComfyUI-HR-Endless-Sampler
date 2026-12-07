@@ -294,8 +294,47 @@ def _select_kv_indices(chunk_idx, prefix_indices, video_indices, attention_scope
     return list(prefix_indices) + [video_indices[k] for k in range(lo, hi)]
 
 
+def _reclaim_comfy_vram_cache(device, needed_bytes, active_model=None):
+    """Flush PyTorch CUDA slabs and evict ComfyUI DynamicVRAM cached blocks so auto storage sees real free VRAM."""
+    if device.type != "cuda" or needed_bytes <= 0:
+        return comfy.model_management.get_free_memory(device) if device.type == "cuda" else 0
+    # First drop unused PyTorch allocator slabs without touching any loaded model weights.
+    comfy.model_management.soft_empty_cache()
+    free_vram = comfy.model_management.get_free_memory(device)
+    if free_vram >= needed_bytes:
+        return free_vram
+    # Evict stale non-active models first while keeping the currently executing MiniMaxH3 model attached.
+    loaded = list(getattr(comfy.model_management, "current_loaded_models", ()))
+    keep_loaded = []
+    dynamic_patchers = []
+    for entry in loaded:
+        if entry.device != device or entry.is_dead():
+            continue
+        patcher = entry.model
+        if patcher is None:
+            continue
+        if active_model is not None and (getattr(patcher, "model", None) is active_model or getattr(getattr(patcher, "model", None), "diffusion_model", None) is active_model):
+            keep_loaded.append(entry)
+        if hasattr(patcher, "is_dynamic") and patcher.is_dynamic() and hasattr(patcher, "partially_unload"):
+            dynamic_patchers.append(patcher)
+    if keep_loaded or len(loaded) > 0:
+        comfy.model_management.free_memory(needed_bytes, device, keep_loaded=keep_loaded)
+    free_vram = comfy.model_management.get_free_memory(device)
+    # If DynamicVRAM (AIMDO vbar) is still caching prior-step blocks from the active model, evict just the deficit.
+    if free_vram < needed_bytes and dynamic_patchers:
+        deficit = needed_bytes - free_vram
+        for patcher in dynamic_patchers:
+            if deficit <= 0:
+                break
+            freed = patcher.partially_unload(patcher.offload_device, deficit)
+            deficit -= max(0, int(freed or 0))
+        comfy.model_management.soft_empty_cache()
+        free_vram = comfy.model_management.get_free_memory(device)
+    return free_vram
+
+
 def _resolve_storage_modes(kv_storage, offload_hidden, layout, model, dtype, device, chunks=None, prefix_indices=None, video_indices=None, attention_scope="full", window_chunks=1):
-    """Resolve 'auto' storage choices against live free VRAM (window scope sizes KV to evicted window)."""
+    """Resolve 'auto' storage choices against live free VRAM (reclaiming ComfyUI cache before deciding)."""
     elem_bytes = torch.empty((), dtype=dtype).element_size()
     hidden_bytes = layout.seq_len * model.hidden_size * elem_bytes
     inner = model.blocks[0].attn.heads * model.blocks[0].attn.head_dim
@@ -308,15 +347,22 @@ def _resolve_storage_modes(kv_storage, offload_hidden, layout, model, dtype, dev
         active_kv_tokens = min(layout.seq_len, prefix_tokens + win_slots * max_vid_chunk)
     # Single-layer Q + K + V buffer footprint (scaled to active evicted window when scope == 'window').
     kv_bytes = active_kv_tokens * inner * elem_bytes * 3
-    free_vram = comfy.model_management.get_free_memory(device) if device.type == "cuda" else 0
+    kv_target_bytes = int(kv_bytes * 1.5) + _AUTO_VRAM_HEADROOM_BYTES
+    hidden_target_bytes = hidden_bytes + _AUTO_VRAM_HEADROOM_BYTES
+    # Reclaim stale PyTorch allocator cache and ComfyUI DynamicVRAM cached blocks when auto mode needs room.
+    if device.type == "cuda" and (kv_storage == "auto" or offload_hidden == "auto"):
+        reclaim_target = (hidden_bytes if offload_hidden != "cpu" else 0) + (int(kv_bytes * 1.5) if kv_storage != "cpu" else 0) + _AUTO_VRAM_HEADROOM_BYTES
+        free_vram = _reclaim_comfy_vram_cache(device, reclaim_target, active_model=model)
+    else:
+        free_vram = comfy.model_management.get_free_memory(device) if device.type == "cuda" else 0
     if offload_hidden == "auto":
-        hidden_on_cpu = device.type == "cuda" and (free_vram < hidden_bytes + _AUTO_VRAM_HEADROOM_BYTES)
+        hidden_on_cpu = device.type == "cuda" and (free_vram < hidden_target_bytes)
     else:
         hidden_on_cpu = offload_hidden == "cpu"
     remaining_vram = free_vram - (0 if hidden_on_cpu else hidden_bytes)
     if kv_storage == "auto":
         # GPU fast path concatenates active K/V once (~1.5x peak); otherwise stream from pinned CPU pool.
-        kv_on_cpu = device.type == "cuda" and (remaining_vram < int(kv_bytes * 1.5) + _AUTO_VRAM_HEADROOM_BYTES)
+        kv_on_cpu = device.type == "cuda" and (remaining_vram < kv_target_bytes)
     else:
         kv_on_cpu = kv_storage == "cpu"
     return kv_on_cpu, hidden_on_cpu

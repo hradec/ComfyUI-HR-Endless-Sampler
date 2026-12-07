@@ -348,6 +348,56 @@ class LayerMajorH3Test(unittest.TestCase):
         self.assertLess((h_evict_gpu - h_ref).abs().max().item(), tol)
         self.assertLess((h_evict_cpu - h_ref).abs().max().item(), tol)
 
+    def test_auto_storage_reclaims_dynamic_vram_cache_between_steps(self):
+        """Auto kv_storage evicts cached DynamicVRAM blocks + PyTorch cache before deciding so Step 2 stays on GPU KV."""
+        import types
+        import comfy.model_management as mm
+        lm = _load_module()
+        fake_dev = torch.device("cuda", 0)
+        state = {"free": 200 * 1024 * 1024, "soft_calls": 0, "partial_calls": 0}
+        active_model = types.SimpleNamespace(hidden_size=3072, blocks=[types.SimpleNamespace(attn=types.SimpleNamespace(heads=24, head_dim=128))])
+        layout = types.SimpleNamespace(seq_len=10000)
+
+        class _FakePatcher:
+            offload_device = torch.device("cpu")
+            model = types.SimpleNamespace(diffusion_model=active_model)
+
+            def is_dynamic(self):
+                return True
+
+            def partially_unload(self, dev, mem_to_free):
+                state["partial_calls"] += 1
+                freed = min(int(mem_to_free), 8 * 1024 * 1024 * 1024)
+                state["free"] += freed
+                return freed
+
+        class _FakeEntry:
+            device = fake_dev
+            model = _FakePatcher()
+
+            def is_dead(self):
+                return False
+
+        orig_get_free = mm.get_free_memory
+        orig_soft = mm.soft_empty_cache
+        orig_free_mem = mm.free_memory
+        orig_loaded = mm.current_loaded_models
+        try:
+            mm.get_free_memory = lambda dev: state["free"]
+            mm.soft_empty_cache = lambda *a, **kw: state.__setitem__("soft_calls", state["soft_calls"] + 1)
+            mm.free_memory = lambda *a, **kw: []
+            mm.current_loaded_models = [_FakeEntry()]
+            kv_on_cpu, hidden_on_cpu = lm._resolve_storage_modes("auto", "gpu", layout, active_model, torch.bfloat16, fake_dev)
+            self.assertFalse(kv_on_cpu)
+            self.assertFalse(hidden_on_cpu)
+            self.assertGreaterEqual(state["partial_calls"], 1)
+            self.assertGreaterEqual(state["soft_calls"], 2)
+        finally:
+            mm.get_free_memory = orig_get_free
+            mm.soft_empty_cache = orig_soft
+            mm.free_memory = orig_free_mem
+            mm.current_loaded_models = orig_loaded
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7587,6 +7587,12 @@ Changes:
   - Added optional `_get_sage_lse_kernel()` auto-detection in `_sdpa_with_lse()` (calibrates log2 vs natural-log LSE once when `sageattention` is installed; falls back cleanly to FlashAttention/SDPA when absent).
 - `tests/test_layer_major_h3.py`: added `test_sliding_window_eviction_and_pinned_async_pool` verifying exact equivalence against naive window attention on both GPU and CPU-streamed pinned-pool paths, `<= 2W+1` live video KV cap, and zero pool slot growth across layers.
 
+## 2026-12-06 — Reclaim ComfyUI DynamicVRAM cache before `kv_storage="auto"` / `offload_hidden="auto"` decision
+
+Changes:
+- `python/layer_major_h3.py`: added `_reclaim_comfy_vram_cache()` called by `_resolve_storage_modes()` when `kv_storage` or `offload_hidden` is `"auto"`. Flushes unused PyTorch CUDA slabs (`soft_empty_cache()`), evicts stale non-active models (`free_memory(..., keep_loaded=...)`), and evicts cached AIMDO DynamicVRAM blocks (`partially_unload`) from dynamic patchers without detaching the running `MiniMaxH3` model — preventing Step 2+ from flipping to `CPU-stream KV` after Step 1 fills DynamicVRAM cache to 98%.
+- `tests/test_layer_major_h3.py`: added `test_auto_storage_reclaims_dynamic_vram_cache_between_steps`.
+
 
 
 
