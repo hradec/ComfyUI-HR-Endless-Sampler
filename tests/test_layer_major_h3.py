@@ -90,6 +90,16 @@ class LayerMajorH3Test(unittest.TestCase):
         self.assertIn("window_chunks", required)
         self.assertIn("kv_storage", required)
         self.assertIn("offload_hidden", required)
+        self.assertIn("kv_dtype", required)
+        self.assertIn("kv_dequant_precision", required)
+        self.assertIn("prefix_full_attention", required)
+        self.assertEqual(required["window_chunks"][0], "STRING")
+        self.assertEqual(required["window_chunks"][1]["default"], "0,-2,-1")
+        self.assertEqual(required["prefix_full_attention"][0], "BOOLEAN")
+        self.assertEqual(required["prefix_full_attention"][1]["default"], False)
+        self.assertEqual(required["kv_dtype"][0], ["bf16", "int8"])
+        self.assertEqual(required["kv_dequant_precision"][0], ["triton_fused", "bf16_inplace", "fp32_lowmem", "fp32_fast"])
+        self.assertEqual(required["kv_dequant_precision"][1]["default"], "triton_fused")
 
     def test_latent_frame_chunking_covers_all_tokens_without_overlap(self):
         """Temporal chunk spans partition latent_t contiguously using H3 FRAME_PER_TOKEN."""
@@ -172,8 +182,8 @@ class LayerMajorH3Test(unittest.TestCase):
             tol = 5e-2 if dtype == torch.bfloat16 else 1e-4
             self.assertLess((out_v.float() - ref_v.float()).abs().max().item(), tol)
             self.assertLess((out_a.float() - ref_a.float()).abs().max().item(), tol)
-            # Sliding-window bidirectional mode runs without error and preserves output shapes.
-            win_wrapper = mod.LayerMajorH3Wrapper(chunk_frames=9, attention_scope="window", window_chunks=1, kv_storage="cpu", offload_hidden="cpu")
+            # Window mode with comma-list spec runs without error and preserves output shapes.
+            win_wrapper = mod.LayerMajorH3Wrapper(chunk_frames=9, attention_scope="window", window_chunks="0,-2,-1", kv_storage="cpu", offload_hidden="cpu")
             win_v, win_a = win_wrapper(_FakeExecutor(model), [video_x, audio_x], timestep, context, {"sample_sigmas": sigmas})
             self.assertEqual(tuple(win_v.shape), tuple(video_x.shape))
             self.assertEqual(tuple(win_a.shape), tuple(audio_x.shape))
@@ -292,6 +302,200 @@ class LayerMajorH3Test(unittest.TestCase):
             self.assertIsNotNone(preview_wrapper.current_chunk)
         finally:
             preview_mod._send = original_send
+
+    def test_int8_quant_dequant_precisions_and_zero_row_safety(self):
+        """All three kv_dequant_precision modes reconstruct accurately, handle zero rows without NaN, and match chunked dequant."""
+        mod = _load_module()
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        torch.manual_seed(314)
+        # Include exact all-zero rows to verify fp16 scale clamping never produces NaN.
+        x1 = torch.randn((1, 4, 25, 32), device=device, dtype=dtype)
+        x2 = torch.randn((1, 4, 19, 32), device=device, dtype=dtype)
+        x1[:, :, 0, :] = 0.0
+        x2[:, :, -1, :] = 0.0
+        for prec in ("bf16_inplace", "fp32_lowmem", "fp32_fast"):
+            c1, s1 = mod._quantize_kv_int8(x1, prec)
+            c2, s2 = mod._quantize_kv_int8(x2, prec)
+            self.assertEqual(c1.dtype, torch.int8)
+            self.assertEqual(s1.dtype, torch.float16)
+            self.assertTrue(torch.isfinite(s1).all())
+            y1 = mod._dequantize_kv_int8(c1, s1, dtype, prec)
+            y_cat = mod._dequantize_kv_int8_chunks([(c1, s1), (c2, s2)], dtype, prec)
+            self.assertTrue(torch.isfinite(y1).all())
+            self.assertTrue(torch.isfinite(y_cat).all())
+            self.assertEqual(tuple(y_cat.shape), (1, 4, 44, 32))
+            ref_cat = torch.cat((x1, x2), dim=2)
+            # Symmetric per-token int8 max relative step is ~1/127 of row amax; verify bounded error.
+            rel_err = (y_cat.float() - ref_cat.float()).abs().max().item() / (ref_cat.float().abs().max().item() + 1e-6)
+            self.assertLess(rel_err, 0.03, "precision=%s rel_err=%s" % (prec, rel_err))
+
+    def test_int8_cpu_offload_decoupled_and_end_to_end(self):
+        """FIX 1+2 discriminating test: kv_storage=cpu with kv_dtype=int8 really offloads to CPU and runs all precision modes."""
+        mod = _load_module()
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        model = _tiny_h3_model(device, dtype, pdd_steps=1)
+        torch.manual_seed(55)
+        video_x = torch.randn((1, 24, 8, 4, 4), device=device, dtype=dtype)
+        audio_x = torch.randn((1, 32, 2, 12), device=device, dtype=dtype)
+        context = torch.randn((1, 8, 128), device=device, dtype=dtype)
+        timestep = torch.tensor([857.14], device=device, dtype=torch.float32)
+        seen_devices = []
+        orig_streamed = mod._streamed_exact_attention
+
+        def _spy_streamed(q_gpu, k_chunks, v_chunks, kv_indices, dev, out_dtype, kv_dequant_precision="bf16_inplace"):
+            for j in kv_indices:
+                self.assertIsInstance(k_chunks[j], tuple)
+                seen_devices.append(k_chunks[j][0].device.type)
+                seen_devices.append(k_chunks[j][1].device.type)
+                seen_devices.append(v_chunks[j][0].device.type)
+            return orig_streamed(q_gpu, k_chunks, v_chunks, kv_indices, dev, out_dtype, kv_dequant_precision)
+
+        mod._streamed_exact_attention = _spy_streamed
+        try:
+            with torch.inference_mode():
+                ref_v, ref_a = model._forward([video_x, audio_x], timestep, context, transformer_options={})
+                for prec in ("triton_fused", "bf16_inplace", "fp32_lowmem", "fp32_fast"):
+                    # CPU-streamed int8 full + window must offload every K/V tuple onto CPU.
+                    seen_devices.clear()
+                    w_cpu = mod.LayerMajorH3Wrapper(chunk_frames=9, attention_scope="full", kv_storage="cpu", offload_hidden="cpu", kv_dtype="int8", kv_dequant_precision=prec)
+                    out_v, out_a = w_cpu(_FakeExecutor(model), [video_x, audio_x], timestep, context, {})
+                    self.assertTrue(len(seen_devices) > 0)
+                    self.assertTrue(all(d == "cpu" for d in seen_devices), "int8 kv_storage=cpu left tensors on GPU: %s" % (set(seen_devices),))
+                    self.assertTrue(torch.isfinite(out_v).all())
+                    self.assertTrue(torch.isfinite(out_a).all())
+                    self.assertLess((out_v.float() - ref_v.float()).abs().mean().item(), 0.05)
+                    # GPU int8 full + window runs without intermediate cat and stays finite & close to bf16 ref.
+                    w_gpu_full = mod.LayerMajorH3Wrapper(chunk_frames=9, attention_scope="full", kv_storage="gpu", offload_hidden="cpu", kv_dtype="int8", kv_dequant_precision=prec)
+                    gv, ga = w_gpu_full(_FakeExecutor(model), [video_x, audio_x], timestep, context, {})
+                    self.assertTrue(torch.isfinite(gv).all())
+                    self.assertLess((gv.float() - ref_v.float()).abs().mean().item(), 0.05)
+                    w_gpu_win = mod.LayerMajorH3Wrapper(chunk_frames=9, attention_scope="window", window_chunks="0,-2,-1", kv_storage="gpu", offload_hidden="cpu", kv_dtype="int8", kv_dequant_precision=prec)
+                    wv, wa = w_gpu_win(_FakeExecutor(model), [video_x, audio_x], timestep, context, {})
+                    self.assertEqual(tuple(wv.shape), tuple(video_x.shape))
+                    self.assertEqual(tuple(wa.shape), tuple(audio_x.shape))
+                    self.assertTrue(torch.isfinite(wv).all())
+        finally:
+            mod._streamed_exact_attention = orig_streamed
+
+    def test_window_chunks_comma_list_and_prefix_full_toggle(self):
+        """Comma-separated window_chunks resolves fixed (>=0) and past (<0) video chunks and honors prefix_full_attention."""
+        mod = _load_module()
+        prefix = [0, 1]
+        video = [2, 3, 4, 5, 6, 7]
+        # prefix_full_attention=False: prefix chunks attend only to prefix + listed fixed video chunks (0 -> chunk 2).
+        self.assertEqual(mod._select_kv_indices(0, prefix, video, "window", "0,-2,-1", prefix_full_attention=False), [0, 1, 2])
+        self.assertEqual(mod._select_kv_indices(1, prefix, video, "window", "0,-2,-1", prefix_full_attention=False), [0, 1, 2])
+        # prefix_full_attention=True: prefix chunks attend to all chunks.
+        self.assertEqual(mod._select_kv_indices(0, prefix, video, "window", "0,-2,-1", prefix_full_attention=True), [0, 1, 2, 3, 4, 5, 6, 7])
+        # Video chunks for "0,-2,-1": always prefix + first (v0) + v_pos-2 + v_pos-1 + self, deduped and in-range.
+        self.assertEqual(mod._select_kv_indices(2, prefix, video, "window", "0,-2,-1"), [0, 1, 2])
+        self.assertEqual(mod._select_kv_indices(3, prefix, video, "window", "0,-2,-1"), [0, 1, 2, 3])
+        self.assertEqual(mod._select_kv_indices(4, prefix, video, "window", "0,-2,-1"), [0, 1, 2, 3, 4])
+        self.assertEqual(mod._select_kv_indices(5, prefix, video, "window", "0,-2,-1"), [0, 1, 2, 3, 4, 5])
+        self.assertEqual(mod._select_kv_indices(6, prefix, video, "window", "0,-2,-1"), [0, 1, 2, 4, 5, 6])
+        self.assertEqual(mod._select_kv_indices(7, prefix, video, "window", "0,-2,-1"), [0, 1, 2, 5, 6, 7])
+        # Past-only "-1" with prefix_full_attention=False: prefix sees prefix only; video chunk 4 sees prefix + [v3, v4].
+        self.assertEqual(mod._select_kv_indices(0, prefix, video, "window", "-1", prefix_full_attention=False), [0, 1])
+        self.assertEqual(mod._select_kv_indices(6, prefix, video, "window", "-1", prefix_full_attention=False), [0, 1, 5, 6])
+        # Out-of-range fixed indices are skipped; non-integer or '+' tokens raise ValueError.
+        self.assertEqual(mod._select_kv_indices(7, prefix, video, "window", "0,99,-1"), [0, 1, 2, 6, 7])
+        with self.assertRaises(ValueError):
+            mod._parse_window_chunks("0,+1,-1")
+        with self.assertRaises(ValueError):
+            mod._parse_window_chunks("0,bad")
+
+    def test_gpu_window_and_int8_stream_without_full_kv_duplication(self):
+        """Discriminating test: GPU window (bf16/int8) and GPU int8 full stream 1 chunk at a time without duplicating K/V."""
+        mod = _load_module()
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        model = _tiny_h3_model(device, dtype, pdd_steps=1)
+        torch.manual_seed(77)
+        video_x = torch.randn((1, 24, 12, 4, 4), device=device, dtype=dtype)
+        audio_x = torch.randn((1, 32, 2, 12), device=device, dtype=dtype)
+        context = torch.randn((1, 8, 128), device=device, dtype=dtype)
+        timestep = torch.tensor([857.14], device=device, dtype=torch.float32)
+        stream_calls = []
+        orig_streamed = mod._streamed_exact_attention
+
+        def _count_streamed(q_gpu, k_chunks, v_chunks, kv_indices, dev, out_dtype, kv_dequant_precision="bf16_inplace"):
+            stream_calls.append(len(kv_indices))
+            return orig_streamed(q_gpu, k_chunks, v_chunks, kv_indices, dev, out_dtype, kv_dequant_precision)
+
+        mod._streamed_exact_attention = _count_streamed
+        try:
+            with torch.inference_mode():
+                # bf16 full keeps single-shot GPU cat (zero streamed calls).
+                stream_calls.clear()
+                w_bf16_full = mod.LayerMajorH3Wrapper(chunk_frames=9, attention_scope="full", kv_storage="gpu", offload_hidden="gpu", kv_dtype="bf16")
+                bf_v, _ = w_bf16_full(_FakeExecutor(model), [video_x, audio_x], timestep, context, {})
+                self.assertEqual(len(stream_calls), 0)
+                # bf16 window streams on GPU (zero full-window duplicate copy) and matches CPU-streamed window exactly.
+                stream_calls.clear()
+                w_bf16_win = mod.LayerMajorH3Wrapper(chunk_frames=9, attention_scope="window", window_chunks="0,-2,-1", kv_storage="gpu", offload_hidden="gpu", kv_dtype="bf16")
+                bw_v, _ = w_bf16_win(_FakeExecutor(model), [video_x, audio_x], timestep, context, {})
+                self.assertGreater(len(stream_calls), 0)
+                w_cpu_win = mod.LayerMajorH3Wrapper(chunk_frames=9, attention_scope="window", window_chunks="0,-2,-1", kv_storage="cpu", offload_hidden="cpu", kv_dtype="bf16")
+                cw_v, _ = w_cpu_win(_FakeExecutor(model), [video_x, audio_x], timestep, context, {})
+                self.assertLess((bw_v.float() - cw_v.float()).abs().max().item(), 1e-2)
+                # int8 full and int8 window stream 1 chunk at a time on GPU so full K/V is never inflated back to bf16.
+                stream_calls.clear()
+                w_i8_full = mod.LayerMajorH3Wrapper(chunk_frames=9, attention_scope="full", kv_storage="gpu", offload_hidden="gpu", kv_dtype="int8", kv_dequant_precision="bf16_inplace")
+                i8f_v, _ = w_i8_full(_FakeExecutor(model), [video_x, audio_x], timestep, context, {})
+                self.assertGreater(len(stream_calls), 0)
+                self.assertLess((i8f_v.float() - bf_v.float()).abs().mean().item(), 0.05)
+                stream_calls.clear()
+                w_i8_win = mod.LayerMajorH3Wrapper(chunk_frames=9, attention_scope="window", window_chunks="0,-2,-1", kv_storage="gpu", offload_hidden="gpu", kv_dtype="int8", kv_dequant_precision="bf16_inplace")
+                i8w_v, _ = w_i8_win(_FakeExecutor(model), [video_x, audio_x], timestep, context, {})
+                self.assertGreater(len(stream_calls), 0)
+                self.assertLess((i8w_v.float() - bw_v.float()).abs().mean().item(), 0.05)
+        finally:
+            mod._streamed_exact_attention = orig_streamed
+
+    def test_triton_fused_int8_kv_accuracy_and_zero_scratch(self):
+        """Sage-style INT8-K + FP8-VT Triton FlashAttention matches bf16 SDPA on GPU & CPU-streamed KV cleanly."""
+        mod = _load_module()
+        pkg = os.path.basename(PLUGIN_ROOT)
+        tk = importlib.import_module("%s.python.triton_kv_int8" % pkg)
+        if not (torch.cuda.is_available() and tk.TRITON_AVAILABLE and torch.cuda.get_device_capability(0) >= (8, 9)):
+            self.skipTest("CUDA SM89+ + Triton required")
+        device = torch.device("cuda:0")
+        dtype = torch.bfloat16
+        torch.manual_seed(2026)
+        for head_dim in (32, 128):
+            q = torch.randn((1, 4, 195, head_dim), device=device, dtype=dtype)
+            ks = [torch.randn((1, 4, n, head_dim), device=device, dtype=dtype) for n in (131, 203, 97)]
+            vs = [torch.randn((1, 4, n, head_dim), device=device, dtype=dtype) for n in (131, 203, 97)]
+            # Include all-zero rows to confirm scale clamping stays finite inside Triton.
+            ks[0][:, :, 0, :] = 0.0
+            vs[2][:, :, -1, :] = 0.0
+            k_i8 = [tk.triton_quantize_k_int8(c) for c in ks]
+            v_f8 = [tk.triton_quantize_v_fp8(c) for c in vs]
+            k_cpu = [(c.cpu(), s.cpu()) for c, s in k_i8]
+            v_cpu = [(vt.cpu(), vs_t.cpu(), sk) for vt, vs_t, sk in v_f8]
+
+            out_gpu = tk.triton_flash_attn_int8_chunks(q, k_i8, v_f8, [0, 1, 2], device, dtype)
+            out_cpu = tk.triton_flash_attn_int8_chunks(q, k_cpu, v_cpu, [0, 1, 2], device, dtype)
+            out_single = tk.triton_flash_attn_int8_chunks(q, k_i8, v_f8, [1], device, dtype)
+            # Also verify TritonSageFullKVBuilder 1-shot contiguous full builder across non-aligned chunk boundaries.
+            builder = tk.TritonSageFullKVBuilder(sum(c.shape[2] for c in ks), 4, head_dim, device)
+            for k_c, v_c in zip(ks, vs):
+                builder.append(k_c, v_c)
+            k_full, v_full = builder.finish()
+            out_builder = tk.triton_flash_attn_int8_chunks(q, [k_full], [v_full], [0], device, dtype)
+            out_ref = F.scaled_dot_product_attention(q, torch.cat(ks, dim=2), torch.cat(vs, dim=2)).squeeze(0).transpose(0, 1).contiguous().reshape(195, -1)
+            out_ref_1 = F.scaled_dot_product_attention(q, ks[1], vs[1]).squeeze(0).transpose(0, 1).contiguous().reshape(195, -1)
+            self.assertTrue(torch.isfinite(out_gpu).all())
+            self.assertTrue(torch.isfinite(out_cpu).all())
+            self.assertTrue(torch.isfinite(out_single).all())
+            self.assertTrue(torch.isfinite(out_builder).all())
+            # GPU and CPU-streamed paths must match identically; 1-shot builder and step paths stay tightly close to bf16 SDPA.
+            self.assertLess((out_gpu.float() - out_cpu.float()).abs().max().item(), 1e-4)
+            self.assertLess((out_gpu.float() - out_ref.float()).abs().mean().item(), 0.01)
+            self.assertLess((out_builder.float() - out_ref.float()).abs().mean().item(), 0.01)
+            self.assertLess((out_single.float() - out_ref_1.float()).abs().mean().item(), 0.01)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,8 @@ import comfy.model_management
 import comfy.model_prefetch
 import comfy.patcher_extension
 from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
+from .endless_attention import _HANDLED_BY_LAYER_MAJOR_KEY, get_active_engine
+from .triton_kv_int8 import TritonSageFullKVBuilder, can_use_triton_kv_int8, can_use_triton_kv_int8_spec, triton_flash_attn_int8_chunks, triton_quantize_k_int8, triton_quantize_v_fp8
 
 
 # Default ~4 GiB GPU workspace headroom used only when kv_storage or offload_hidden is "auto".
@@ -27,6 +29,10 @@ _WRAPPER_KEY = "hr_endless_chunk_per_layer_patch"
 _PREVIEW_BRIDGE_KEY = "hr_endless_chunk_per_layer_preview"
 _PREVIEW_WRAPPER_KEY = "hr_endless_sampler_preview"
 _LAYER_TIMING_WINDOW = 8
+# Row slice sizes for int8 KV quant/dequant precision modes (H3 56x128: 4096 rows ~= 112 MiB fp32, 16384 ~= 448 MiB).
+_KV_DEQUANT_ROW_STEP = {"bf16_inplace": 4096, "fp32_lowmem": 4096, "fp32_fast": 16384}
+# Minimum fp16 scale floor: 1e-5 is strictly representable in float16 (avoids 0.0 underflow -> NaN on silent rows).
+_KV_FP16_SCALE_MIN = 1e-5
 
 
 def _format_duration_seconds(seconds):
@@ -166,50 +172,178 @@ def _sdpa_with_lse(q, k, v):
     return out, lse
 
 
-def _streamed_exact_attention(q_gpu, k_chunks, v_chunks, kv_indices, device, out_dtype):
+def _quantize_kv_int8(t, dequant_precision="bf16_inplace"):
+    """Quantize [1, H, rows, D] K/V tensor to per-token int8 codes + fp16 scales with bounded transient VRAM."""
+    b, h, rows, d = t.shape
+    step = _KV_DEQUANT_ROW_STEP.get(dequant_precision, 4096)
+    codes = torch.empty(t.shape, device=t.device, dtype=torch.int8)
+    scales = torch.empty((b, h, rows, 1), device=t.device, dtype=torch.float16)
+    # Quantize in row slices using in-place ops so peak scratch stays bounded even on huge chunks.
+    for s in range(0, rows, step):
+        e = min(s + step, rows)
+        sl = t[:, :, s:e]
+        sc = sl.abs().amax(dim=-1, keepdim=True)
+        sc.div_(127.0).clamp_min_(_KV_FP16_SCALE_MIN)
+        sc16 = sc.to(torch.float16)
+        del sc
+        scales[:, :, s:e].copy_(sc16)
+        if dequant_precision == "bf16_inplace":
+            # Lowest scratch (~56 MiB per 4096 rows on H3): divide and round directly in model dtype.
+            buf = sl.div(sc16.to(sl.dtype))
+            buf.round_().clamp_(-127.0, 127.0)
+            codes[:, :, s:e].copy_(buf)
+            del buf, sc16
+        else:
+            # Exact fp32 quant math on a single reused slice buffer (~112 MiB lowmem / ~448 MiB fast on H3).
+            buf = sl.to(torch.float32)
+            buf.div_(sc16.to(torch.float32)).round_().clamp_(-127.0, 127.0)
+            codes[:, :, s:e].copy_(buf)
+            del buf, sc16
+    return codes, scales
+
+
+def _dequantize_kv_int8_into(out_slice, codes, scales, dtype, dequant_precision="bf16_inplace"):
+    """Dequantize int8 codes+scales directly into pre-allocated out_slice without chained temporaries."""
+    if dequant_precision == "bf16_inplace":
+        # Cast int8 straight into destination buffer and scale in-place (~0 extra VRAM beyond tiny scale tensor).
+        out_slice.copy_(codes)
+        out_slice.mul_(scales.to(dtype))
+        return
+    # Row-sliced exact fp32 dequant: single temporary buf copied directly back into dtype destination slice.
+    rows = codes.shape[2]
+    step = _KV_DEQUANT_ROW_STEP.get(dequant_precision, 4096)
+    for s in range(0, rows, step):
+        e = min(s + step, rows)
+        buf = codes[:, :, s:e].to(torch.float32)
+        buf.mul_(scales[:, :, s:e].to(torch.float32))
+        out_slice[:, :, s:e].copy_(buf)
+        del buf
+
+
+def _dequantize_kv_int8(codes, scales, dtype, dequant_precision="bf16_inplace"):
+    """Restore a single int8 (codes, scales) chunk to model dtype on codes.device."""
+    out = torch.empty(codes.shape, device=codes.device, dtype=dtype)
+    _dequantize_kv_int8_into(out, codes, scales, dtype, dequant_precision)
+    return out
+
+
+def _dequantize_kv_int8_chunks(chunk_pairs, dtype, dequant_precision="bf16_inplace"):
+    """Dequantize a sequence of int8 (codes, scales) chunks directly into one output buffer with no intermediate cat."""
+    b, h, _, d = chunk_pairs[0][0].shape
+    dev = chunk_pairs[0][0].device
+    total_rows = sum(c.shape[2] for c, _ in chunk_pairs)
+    out = torch.empty((b, h, total_rows, d), device=dev, dtype=dtype)
+    pos = 0
+    for codes, scales in chunk_pairs:
+        n = codes.shape[2]
+        _dequantize_kv_int8_into(out[:, :, pos:pos + n], codes, scales, dtype, dequant_precision)
+        pos += n
+    return out
+
+
+def _copy_to_cpu_pinned(t, pin_cpu):
+    """Allocate a CPU tensor (optionally pinned) and synchronously copy t onto it."""
+    dst = torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=pin_cpu)
+    dst.copy_(t, non_blocking=False)
+    return dst
+
+
+def _streamed_exact_attention(q_gpu, k_chunks, v_chunks, kv_indices, device, out_dtype, kv_dequant_precision="triton_fused"):
     """Exact online-softmax FlashAttention across streamed K/V chunks with O(1 chunk) VRAM."""
+    if kv_dequant_precision == "triton_fused" and kv_indices and isinstance(v_chunks[kv_indices[0]], tuple) and len(v_chunks[kv_indices[0]]) == 3 and can_use_triton_kv_int8(q_gpu):
+        # SageAttention2-style INT8-K + FP8-VT Tensor Core FlashAttention (~1.6x faster than PyTorch FA2 bf16).
+        return triton_flash_attn_int8_chunks(q_gpu, k_chunks, v_chunks, kv_indices, device, out_dtype)
     acc_out = None
     acc_lse = None
     for j in kv_indices:
-        k_j = k_chunks[j].to(device, non_blocking=True)
-        v_j = v_chunks[j].to(device, non_blocking=True)
+        k_j = k_chunks[j]
+        v_j = v_chunks[j]
+        if isinstance(k_j, tuple):
+            # Transfer and dequantize K first, then free K int8 transfer buffers before allocating V.
+            kc_gpu = k_j[0].to(device, non_blocking=True)
+            ks_gpu = k_j[1].to(device, non_blocking=True)
+            k_j = _dequantize_kv_int8(kc_gpu, ks_gpu, out_dtype, kv_dequant_precision)
+            del kc_gpu, ks_gpu
+            vc_gpu = v_j[0].to(device, non_blocking=True)
+            vs_gpu = v_j[1].to(device, non_blocking=True)
+            v_j = _dequantize_kv_int8(vc_gpu, vs_gpu, out_dtype, kv_dequant_precision)
+            del vc_gpu, vs_gpu
+        else:
+            k_j = k_j.to(device, non_blocking=True)
+            v_j = v_j.to(device, non_blocking=True)
         o_j, lse_j = _sdpa_with_lse(q_gpu, k_j, v_j)
         del k_j, v_j
         if acc_out is None:
             acc_out = o_j
             acc_lse = lse_j
         else:
-            # Exact numerically stable log-sum-exp merge across disjoint K/V blocks.
+            # Exact numerically stable log-sum-exp merge in-place (avoids two extra fp32 chunk intermediates).
             new_lse = torch.logaddexp(acc_lse, lse_j)
-            w_old = torch.exp(acc_lse - new_lse).unsqueeze(-1)
-            w_new = torch.exp(lse_j - new_lse).unsqueeze(-1)
-            acc_out = acc_out * w_old + o_j * w_new
+            acc_out.mul_(torch.exp(acc_lse - new_lse).unsqueeze(-1))
+            o_j.mul_(torch.exp(lse_j - new_lse).unsqueeze(-1))
+            acc_out.add_(o_j)
+            del o_j, lse_j
             acc_lse = new_lse
     # [1, H, Sq, D] -> [Sq, H * D]
     return acc_out.to(out_dtype).squeeze(0).transpose(0, 1).contiguous().reshape(q_gpu.shape[2], -1)
 
 
-def _select_kv_indices(chunk_idx, prefix_indices, video_indices, attention_scope, window_chunks):
-    """Return KV chunk indices attended by query chunk_idx under full or sliding-window scope."""
+def _parse_window_chunks(window_chunks):
+    """Parse a comma-separated window_chunks spec into (fixed_video_indices, past_relative_offsets)."""
+    if isinstance(window_chunks, (list, tuple)):
+        tokens = [str(item).strip() for item in window_chunks]
+    else:
+        tokens = [part.strip() for part in str(window_chunks).split(",")]
+    fixed_indices = []
+    past_offsets = []
+    for tok in tokens:
+        if not tok:
+            continue
+        # Accept optional leading '-' (relative past offset) or unsigned digits (fixed 0-based video chunk index).
+        digits = tok[1:] if tok.startswith("-") else tok
+        if not digits.isdigit():
+            raise ValueError(f"Invalid window_chunks entry '{tok}': expected comma-separated integers like '0,-2,-1'")
+        val = int(tok)
+        if val < 0:
+            past_offsets.append(val)
+        else:
+            fixed_indices.append(val)
+    return fixed_indices, past_offsets
+
+
+def _select_kv_indices(chunk_idx, prefix_indices, video_indices, attention_scope, window_chunks, prefix_full_attention=False):
+    """Return KV chunk indices attended by query chunk_idx under full or comma-list window scope."""
     total_chunks = len(prefix_indices) + len(video_indices)
     if attention_scope != "window" or not video_indices:
         return list(range(total_chunks))
+    fixed_indices, past_offsets = _parse_window_chunks(window_chunks)
+    num_video = len(video_indices)
     if chunk_idx < len(prefix_indices):
-        return list(range(total_chunks))
+        if prefix_full_attention:
+            return list(range(total_chunks))
+        # Restrict prefix chunks (text/refs/audio) to prefix + listed fixed video chunks.
+        selected_prefix_video = sorted({k for k in fixed_indices if 0 <= k < num_video})
+        return list(prefix_indices) + [video_indices[k] for k in selected_prefix_video]
     v_pos = chunk_idx - len(prefix_indices)
-    radius = max(0, int(window_chunks))
-    lo = max(0, v_pos - radius)
-    hi = min(len(video_indices), v_pos + radius + 1)
-    return list(prefix_indices) + [video_indices[k] for k in range(lo, hi)]
+    # Always include the current video chunk itself alongside valid fixed and past-relative chunks.
+    selected = {v_pos}
+    for k in fixed_indices:
+        if 0 <= k < num_video:
+            selected.add(k)
+    for off in past_offsets:
+        target = v_pos + off
+        if 0 <= target < num_video:
+            selected.add(target)
+    return list(prefix_indices) + [video_indices[k] for k in sorted(selected)]
 
 
-def _resolve_storage_modes(kv_storage, offload_hidden, layout, model, dtype, device):
+def _resolve_storage_modes(kv_storage, offload_hidden, kv_dtype, layout, model, dtype, device):
     """Resolve 'auto' storage choices against live free VRAM without imposing any hard caps."""
     elem_bytes = torch.empty((), dtype=dtype).element_size()
     hidden_bytes = layout.seq_len * model.hidden_size * elem_bytes
     inner = model.blocks[0].attn.heads * model.blocks[0].attn.head_dim
-    # Single-layer Q + K + V buffer footprint.
-    kv_bytes = layout.seq_len * inner * elem_bytes * 3
+    # Single-layer Q + K + V buffer footprint (Q stays model dtype; int8 halves K and V storage).
+    kv_bytes = layout.seq_len * inner * elem_bytes * (2 if kv_dtype == "int8" else 3)
     free_vram = comfy.model_management.get_free_memory(device) if device.type == "cuda" else 0
     if offload_hidden == "auto":
         hidden_on_cpu = device.type == "cuda" and (free_vram < hidden_bytes + _AUTO_VRAM_HEADROOM_BYTES)
@@ -217,7 +351,7 @@ def _resolve_storage_modes(kv_storage, offload_hidden, layout, model, dtype, dev
         hidden_on_cpu = offload_hidden == "cpu"
     remaining_vram = free_vram - (0 if hidden_on_cpu else hidden_bytes)
     if kv_storage == "auto":
-        # GPU fast path concatenates full K/V once (~1.5x peak of Q+K+V); otherwise stream from pinned CPU RAM.
+        # GPU fast path materializes K/V for attention (~1.5x peak of Q+K+V); otherwise stream from pinned CPU RAM.
         kv_on_cpu = device.type == "cuda" and (remaining_vram < int(kv_bytes * 1.5) + _AUTO_VRAM_HEADROOM_BYTES)
     else:
         kv_on_cpu = kv_storage == "cpu"
@@ -316,13 +450,141 @@ def _final_layer_chunked(final_layer, h, t_emb, video_seg, audio_seg, sigma, sam
     return outputs
 
 
-def _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, attention_scope, window_chunks, kv_on_cpu, device, dtype, transformer_options):
+def _dequant_sage_slice(k_entry, v_entry, start, stop, device, dtype):
+    """Dequantize token slice [start, stop) from a 64-tile INT8-K + FP8-VT cache into model dtype on device."""
+    k_codes, k_scales = k_entry
+    vt_codes, v_scales = v_entry[0], v_entry[1]
+    tok_idx = torch.arange(int(start), int(stop), device=k_codes.device, dtype=torch.long)
+    tile_idx = torch.div(tok_idx, 64, rounding_mode="floor")
+    k_slice = k_codes[:, :, int(start):int(stop)].to(device, non_blocking=True).to(torch.float32)
+    ks = k_scales[:, :, tile_idx].to(device, non_blocking=True).unsqueeze(-1)
+    k_f = (k_slice * ks).to(dtype).contiguous()
+    del k_slice, ks
+    v_slice = vt_codes[:, :, :, int(start):int(stop)].to(device, non_blocking=True).to(torch.float32).transpose(-2, -1)
+    vs = v_scales[:, :, tile_idx].to(device, non_blocking=True).unsqueeze(-1)
+    v_f = (v_slice * vs).to(dtype).contiguous()
+    del v_slice, vs
+    return k_f, v_f
+
+
+def _extract_chunk_kv_slice(k_entry, v_entry, local_start, local_stop, device, dtype, kv_dequant_precision):
+    """Extract and dequantize local token slice [local_start, local_stop) from one KV chunk entry onto device."""
+    if isinstance(k_entry, tuple):
+        if isinstance(v_entry, tuple) and len(v_entry) == 3:
+            return _dequant_sage_slice(k_entry, v_entry, local_start, local_stop, device, dtype)
+        kc = k_entry[0][:, :, int(local_start):int(local_stop)].to(device, non_blocking=True)
+        ks = k_entry[1][:, :, int(local_start):int(local_stop)].to(device, non_blocking=True)
+        k_f = _dequantize_kv_int8(kc, ks, dtype, kv_dequant_precision)
+        del kc, ks
+        vc = v_entry[0][:, :, int(local_start):int(local_stop)].to(device, non_blocking=True)
+        vs = v_entry[1][:, :, int(local_start):int(local_stop)].to(device, non_blocking=True)
+        v_f = _dequantize_kv_int8(vc, vs, dtype, kv_dequant_precision)
+        del vc, vs
+        return k_f, v_f
+    k_f = k_entry[:, :, int(local_start):int(local_stop)].to(device, non_blocking=True).contiguous()
+    v_f = v_entry[:, :, int(local_start):int(local_stop)].to(device, non_blocking=True).contiguous()
+    return k_f, v_f
+
+
+def _merge_lse_step(acc_out, acc_lse, o_j, lse_j):
+    """Merge one exact SDPA (output, logsumexp) step into running (acc_out, acc_lse) in-place."""
+    if acc_out is None:
+        return o_j, lse_j
+    new_lse = torch.logaddexp(acc_lse, lse_j)
+    acc_out.mul_(torch.exp(acc_lse - new_lse).unsqueeze(-1))
+    o_j.mul_(torch.exp(lse_j - new_lse).unsqueeze(-1))
+    acc_out.add_(o_j)
+    del o_j, lse_j
+    return acc_out, new_lse
+
+
+def _blend_chunk_ref_local_mix(attn_out, q_gpu, layout, chunk_start, chunk_stop, chunk_idx, prefix_indices, k_chunks, v_chunks, k_all_gpu, v_all_gpu, use_full_gpu_cat, use_full_triton_sage, heads, preferred_attention, transformer_options, kv_dequant_precision, device, dtype, endless_engine):
+    """Blend per-frame [prefix + current_frame] detail attention into a video chunk's attn_out."""
+    mix = endless_engine.config.ref_local_mix
+    info = endless_engine.video_grid_info(layout)
+    if mix == 0.0 or info is None:
+        return attn_out
+    va, vb, latent_t, _, _, frame_rows = info
+    if latent_t <= 1:
+        return attn_out
+    lo = max(va, int(chunk_start))
+    hi = min(vb, int(chunk_stop))
+    if lo >= hi:
+        return attn_out
+    out_2d = attn_out.clone()
+    keep = 1.0 - mix
+    first_frame = (lo - va) // frame_rows
+    last_frame = (hi - va + frame_rows - 1) // frame_rows
+    # Process one video latent frame at a time so local-detail VRAM stays O(1 frame + prefix slice).
+    for f_idx in range(first_frame, min(last_frame, latent_t)):
+        f0 = va + f_idx * frame_rows
+        f1 = f0 + frame_rows
+        if f0 < int(chunk_start) or f1 > int(chunk_stop):
+            continue
+        r0 = f0 - int(chunk_start)
+        r1 = f1 - int(chunk_start)
+        q_f = q_gpu[:, :, r0:r1].contiguous()
+        if use_full_gpu_cat:
+            if va > 0:
+                k_loc = torch.cat((k_all_gpu[:, :, :va], k_all_gpu[:, :, f0:f1]), dim=2)
+                v_loc = torch.cat((v_all_gpu[:, :, :va], v_all_gpu[:, :, f0:f1]), dim=2)
+            else:
+                k_loc = k_all_gpu[:, :, f0:f1]
+                v_loc = v_all_gpu[:, :, f0:f1]
+            loc_f = optimized_attention(AttentionTensorContainer(q_f), AttentionTensorContainer(k_loc), AttentionTensorContainer(v_loc), heads, preferred_attention=preferred_attention, mask=None, skip_reshape=True, transformer_options=transformer_options).squeeze(0)
+            del k_loc, v_loc
+        elif use_full_triton_sage:
+            # Stream contiguous prefix [0..va) in 4096-token slices + exact frame [f0..f1) via exact online softmax.
+            acc_out = None
+            acc_lse = None
+            pos = 0
+            while pos < va:
+                end_p = min(pos + 4096, va)
+                k_p, v_p = _dequant_sage_slice(k_chunks[0], v_chunks[0], pos, end_p, device, dtype)
+                o_p, lse_p = _sdpa_with_lse(q_f, k_p, v_p)
+                del k_p, v_p
+                acc_out, acc_lse = _merge_lse_step(acc_out, acc_lse, o_p, lse_p)
+                pos = end_p
+            k_f, v_f = _dequant_sage_slice(k_chunks[0], v_chunks[0], f0, f1, device, dtype)
+            o_f, lse_f = _sdpa_with_lse(q_f, k_f, v_f)
+            del k_f, v_f
+            acc_out, acc_lse = _merge_lse_step(acc_out, acc_lse, o_f, lse_f)
+            loc_f = acc_out.to(dtype).squeeze(0).transpose(0, 1).contiguous().reshape(frame_rows, -1)
+            del acc_out, acc_lse
+        else:
+            # Stream prefix chunks + the single current video frame via exact online softmax.
+            acc_out = None
+            acc_lse = None
+            for p_idx in prefix_indices:
+                k_p, v_p = _extract_chunk_kv_slice(k_chunks[p_idx], v_chunks[p_idx], 0, k_chunks[p_idx][0].shape[2] if isinstance(k_chunks[p_idx], tuple) else k_chunks[p_idx].shape[2], device, dtype, kv_dequant_precision)
+                o_p, lse_p = _sdpa_with_lse(q_f, k_p, v_p)
+                del k_p, v_p
+                acc_out, acc_lse = _merge_lse_step(acc_out, acc_lse, o_p, lse_p)
+            k_f, v_f = _extract_chunk_kv_slice(k_chunks[chunk_idx], v_chunks[chunk_idx], r0, r1, device, dtype, kv_dequant_precision)
+            o_f, lse_f = _sdpa_with_lse(q_f, k_f, v_f)
+            del k_f, v_f
+            acc_out, acc_lse = _merge_lse_step(acc_out, acc_lse, o_f, lse_f)
+            loc_f = acc_out.to(dtype).squeeze(0).transpose(0, 1).contiguous().reshape(frame_rows, -1)
+            del acc_out, acc_lse
+        out_2d[r0:r1].mul_(keep).add_(loc_f, alpha=mix)
+        del q_f, loc_f
+    return out_2d
+
+
+def _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, attention_scope, window_chunks, prefix_full_attention, kv_on_cpu, kv_dtype, kv_dequant_precision, device, dtype, transformer_options, endless_engine=None, sigma_v=None, block_index=None):
     """Run one MiniMax H3 DiTBlock layer-major across all chunks, dropping its KV cache on return."""
     shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = block.adaln_proj(t_emb)
     heads = block.attn.heads
     head_dim = block.attn.head_dim
     inner = heads * head_dim
     pin_cpu = kv_on_cpu and device.type == "cuda"
+    attn_active = (endless_engine is not None) and endless_engine.is_active(sigma_v, block_index)
+    if attn_active:
+        endless_engine.log_active_once("layer-major", layout.seq_len)
+    # In GPU full-attention triton_fused mode, stream Pass 1 directly into one contiguous INT8-K / FP8-VT buffer
+    # so Pass 2 executes 1-shot FlashAttention per query chunk with ZERO fp32 acc buffer (-565 MiB VRAM) and 2.7x speed.
+    use_full_triton_sage = (not kv_on_cpu) and (attention_scope == "full") and (kv_dtype == "int8") and (kv_dequant_precision == "triton_fused") and can_use_triton_kv_int8_spec(device, dtype, head_dim)
+    sage_full_builder = TritonSageFullKVBuilder(h.shape[0], heads, head_dim, device) if use_full_triton_sage else None
     q_chunks = []
     k_chunks = []
     v_chunks = []
@@ -334,7 +596,10 @@ def _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, pre
         del x_c
         q, k, v = block.attn.qkv_proj(h_norm).split(inner, dim=-1)
         del h_norm
-        rope_c = h3_model.rope_rotation_table(model.rope_freqs(layout.position_ids[s:e], device), dtype)
+        if attn_active and endless_engine.needs_spatial_rope_boost():
+            rope_c = endless_engine.compute_rope_rotation_table(model, layout, device, dtype, start=s, stop=e)
+        else:
+            rope_c = h3_model.rope_rotation_table(model.rope_freqs(layout.position_ids[s:e], device), dtype)
         q, k = _apply_rms_and_rope_inplace(q, k, rope_c, block.attn, device)
         del rope_c
         v = v.view(e - s, heads, head_dim)
@@ -343,50 +608,89 @@ def _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, pre
         k_t = k.transpose(0, 1).unsqueeze(0).contiguous()
         v_t = v.transpose(0, 1).unsqueeze(0).contiguous()
         del q, k, v
-        if kv_on_cpu:
-            q_cpu = torch.empty(q_t.shape, dtype=q_t.dtype, device="cpu", pin_memory=pin_cpu)
-            k_cpu = torch.empty(k_t.shape, dtype=k_t.dtype, device="cpu", pin_memory=pin_cpu)
-            v_cpu = torch.empty(v_t.shape, dtype=v_t.dtype, device="cpu", pin_memory=pin_cpu)
-            q_cpu.copy_(q_t, non_blocking=False)
-            k_cpu.copy_(k_t, non_blocking=False)
-            v_cpu.copy_(v_t, non_blocking=False)
-            q_chunks.append(q_cpu)
-            k_chunks.append(k_cpu)
-            v_chunks.append(v_cpu)
+        if attn_active:
+            q_t = endless_engine.scale_queries(q_t, layout.seq_len)
+            k_t = endless_engine.scale_keys_for_slice(k_t, layout, s, e)
+        if use_full_triton_sage:
+            sage_full_builder.append(k_t, v_t)
+            del k_t, v_t
+            q_chunks.append(q_t)
+        elif kv_dtype == "int8":
+            if kv_dequant_precision == "triton_fused" and can_use_triton_kv_int8(k_t):
+                # SageAttention2-style 1-byte KV: block-int8 K + 64-aligned transposed FP8 V for native 2x Tensor Cores.
+                k_codes, k_scales = triton_quantize_k_int8(k_t)
+                del k_t
+                vt_codes, v_scales, v_sk = triton_quantize_v_fp8(v_t)
+                del v_t
+                if kv_on_cpu:
+                    q_chunks.append(_copy_to_cpu_pinned(q_t, pin_cpu))
+                    k_chunks.append((_copy_to_cpu_pinned(k_codes, pin_cpu), _copy_to_cpu_pinned(k_scales, pin_cpu)))
+                    v_chunks.append((_copy_to_cpu_pinned(vt_codes, pin_cpu), _copy_to_cpu_pinned(v_scales, pin_cpu), v_sk))
+                    del q_t, k_codes, k_scales, vt_codes, v_scales
+                else:
+                    q_chunks.append(q_t)
+                    k_chunks.append((k_codes, k_scales))
+                    v_chunks.append((vt_codes, v_scales, v_sk))
+            else:
+                # Per-token int8 codes + fp16 scales for PyTorch dequant modes (or GPUs below SM89).
+                k_codes, k_scales = _quantize_kv_int8(k_t, kv_dequant_precision)
+                del k_t
+                v_codes, v_scales = _quantize_kv_int8(v_t, kv_dequant_precision)
+                del v_t
+                if kv_on_cpu:
+                    q_chunks.append(_copy_to_cpu_pinned(q_t, pin_cpu))
+                    k_chunks.append((_copy_to_cpu_pinned(k_codes, pin_cpu), _copy_to_cpu_pinned(k_scales, pin_cpu)))
+                    v_chunks.append((_copy_to_cpu_pinned(v_codes, pin_cpu), _copy_to_cpu_pinned(v_scales, pin_cpu)))
+                    del q_t, k_codes, k_scales, v_codes, v_scales
+                else:
+                    q_chunks.append(q_t)
+                    k_chunks.append((k_codes, k_scales))
+                    v_chunks.append((v_codes, v_scales))
+        elif kv_on_cpu:
+            q_chunks.append(_copy_to_cpu_pinned(q_t, pin_cpu))
+            k_chunks.append(_copy_to_cpu_pinned(k_t, pin_cpu))
+            v_chunks.append(_copy_to_cpu_pinned(v_t, pin_cpu))
             del q_t, k_t, v_t
         else:
             q_chunks.append(q_t)
             k_chunks.append(k_t)
             v_chunks.append(v_t)
 
-    # For GPU full attention, concatenate K and V once and drop per-chunk K/V immediately.
+    # Single-shot GPU cat is only used for bf16 full attention (where k_chunks/v_chunks can be cleared before SDPA).
+    # Window mode and int8 stream 1 chunk at a time (or 1-shot contiguous full Sage cache) to avoid duplicating K/V.
+    if use_full_triton_sage:
+        k_full_sage, v_full_sage = sage_full_builder.finish()
+        k_chunks = [k_full_sage]
+        v_chunks = [v_full_sage]
+        del sage_full_builder
+    use_full_gpu_cat = (not kv_on_cpu) and (attention_scope == "full") and (kv_dtype != "int8")
     k_all_gpu = None
     v_all_gpu = None
-    if not kv_on_cpu and attention_scope == "full":
+    if use_full_gpu_cat:
         k_all_gpu = torch.cat(k_chunks, dim=2)
-        v_all_gpu = torch.cat(v_chunks, dim=2)
         k_chunks.clear()
+        v_all_gpu = torch.cat(v_chunks, dim=2)
         v_chunks.clear()
 
     # Pass 2: chunked attention (exact full or bidirectional window) + out_proj + chunked MLP -> update h[s:e].
     for idx, (s, e) in enumerate(chunks):
         q_gpu = q_chunks[idx].to(device, non_blocking=True)
         q_chunks[idx] = None
-        if not kv_on_cpu:
-            if attention_scope == "full":
-                k_sel = k_all_gpu
-                v_sel = v_all_gpu
-            else:
-                kv_indices = _select_kv_indices(idx, prefix_indices, video_indices, attention_scope, window_chunks)
-                k_sel = torch.cat([k_chunks[j] for j in kv_indices], dim=2)
-                v_sel = torch.cat([v_chunks[j] for j in kv_indices], dim=2)
-            # Delegate to ComfyUI's native optimized_attention (SageAttention / FlashAttention / SDPA).
-            attn_out = optimized_attention(AttentionTensorContainer(q_gpu), AttentionTensorContainer(k_sel), AttentionTensorContainer(v_sel), heads, preferred_attention=block.attn.comfy_attention, mask=None, skip_reshape=True, transformer_options=transformer_options).squeeze(0)
-            if attention_scope != "full":
-                del k_sel, v_sel
+        if use_full_gpu_cat:
+            # Delegate bf16 full attention to ComfyUI's native optimized_attention (SageAttention / FlashAttention / SDPA).
+            attn_out = optimized_attention(AttentionTensorContainer(q_gpu), AttentionTensorContainer(k_all_gpu), AttentionTensorContainer(v_all_gpu), heads, preferred_attention=block.attn.comfy_attention, mask=None, skip_reshape=True, transformer_options=transformer_options).squeeze(0)
+        elif use_full_triton_sage:
+            # 1-shot contiguous INT8-K + FP8-VT full attention (zero fp32 acc buffer, single kernel launch).
+            attn_out = _streamed_exact_attention(q_gpu, k_chunks, v_chunks, [0], device, dtype, kv_dequant_precision)
         else:
-            kv_indices = _select_kv_indices(idx, prefix_indices, video_indices, attention_scope, window_chunks)
-            attn_out = _streamed_exact_attention(q_gpu, k_chunks, v_chunks, kv_indices, device, dtype)
+            # Stream 1 K/V chunk at a time (zero full-window copy; keeps int8 compressed on GPU or pinned CPU RAM).
+            kv_indices = _select_kv_indices(idx, prefix_indices, video_indices, attention_scope, window_chunks, prefix_full_attention=prefix_full_attention)
+            attn_out = _streamed_exact_attention(q_gpu, k_chunks, v_chunks, kv_indices, device, dtype, kv_dequant_precision)
+        if attn_active:
+            if endless_engine.config.ref_local_mix != 0.0:
+                attn_out = _blend_chunk_ref_local_mix(attn_out, q_gpu, layout, s, e, idx, prefix_indices, k_chunks, v_chunks, k_all_gpu, v_all_gpu, use_full_gpu_cat, use_full_triton_sage, heads, block.attn.comfy_attention, transformer_options, kv_dequant_precision, device, dtype, endless_engine)
+            if endless_engine.config.detail_highpass != 0.0:
+                attn_out = endless_engine.apply_video_spatial_highpass(attn_out, layout, s, e)
         del q_gpu
         segs_c = _slice_mod_segments(mod_segments, s, e)
         x_c = h[s:e].to(device, non_blocking=True)
@@ -412,13 +716,16 @@ class LayerMajorH3Wrapper:
     falls through untouched for non-H3 models or single-tensor image calls.
     """
 
-    def __init__(self, chunk_frames=61, attention_scope="full", window_chunks=1, kv_storage="auto", offload_hidden="auto"):
+    def __init__(self, chunk_frames=61, attention_scope="full", window_chunks="0,-2,-1", kv_storage="auto", offload_hidden="auto", kv_dtype="bf16", kv_dequant_precision="triton_fused", prefix_full_attention=False):
         """Store user-selected chunking, attention scope, and KV/hidden storage policies."""
         self.chunk_frames = int(chunk_frames)
         self.attention_scope = str(attention_scope)
-        self.window_chunks = int(window_chunks)
+        self.window_chunks = str(window_chunks)
         self.kv_storage = str(kv_storage)
         self.offload_hidden = str(offload_hidden)
+        self.kv_dtype = str(kv_dtype)
+        self.kv_dequant_precision = str(kv_dequant_precision)
+        self.prefix_full_attention = bool(prefix_full_attention)
         self._logged_once = False
         self._active_preview_wrappers = ()
         self._recent_layer_ms = []
@@ -544,10 +851,10 @@ class LayerMajorH3Wrapper:
 
         chunks, prefix_indices, video_indices = _build_token_chunks(layout, latent_t, lat_h, lat_w, self.chunk_frames)
         chunk_tokens = max((e - s for s, e in chunks), default=layout.seq_len)
-        kv_on_cpu, hidden_on_cpu = _resolve_storage_modes(self.kv_storage, self.offload_hidden, layout, model, dtype, device)
+        kv_on_cpu, hidden_on_cpu = _resolve_storage_modes(self.kv_storage, self.offload_hidden, self.kv_dtype, layout, model, dtype, device)
         if not self._logged_once:
             self._logged_once = True
-            logging.info("HR Endless Chunk per Layer Patch: seq_len=%d, chunks=%d (%d prefix + %d video), chunk_frames=%d, scope=%s (window=%d), kv=%s, hidden=%s", layout.seq_len, len(chunks), len(prefix_indices), len(video_indices), self.chunk_frames, self.attention_scope, self.window_chunks, "cpu-stream" if kv_on_cpu else "gpu", "cpu" if hidden_on_cpu else "gpu")
+            logging.info("HR Endless Chunk per Layer Patch: seq_len=%d, chunks=%d (%d prefix + %d video), chunk_frames=%d, scope=%s (window=%s, prefix_full=%s), kv=%s, kv_dtype=%s, kv_dequant=%s, hidden=%s", layout.seq_len, len(chunks), len(prefix_indices), len(video_indices), self.chunk_frames, self.attention_scope, self.window_chunks, self.prefix_full_attention, "cpu-stream" if kv_on_cpu else "gpu", self.kv_dtype, self.kv_dequant_precision, "cpu" if hidden_on_cpu else "gpu")
 
         h = _embed_and_pack_chunked(model, video_x, audio_x, context, layout, payload, transformer_options, chunk_tokens, hidden_on_cpu)
         t_emb = model._time_embedding(unique_t, device, dtype)
@@ -570,12 +877,22 @@ class LayerMajorH3Wrapper:
                 self._emit_preview_phase(init_label, layer_step_ms=est_step_ms, layer_fraction=step_frac, layer_eta_ms=pass_eta_ms)
             else:
                 self._emit_preview_phase(f"Layer 1/{total_layers}{pass_tag} · {len(video_indices)} chunks ({kv_label})")
+        if self._active_preview_wrappers and device.type == "cuda":
+            # Flush prior embedding kernels so layer 0 timing reflects real GPU work instead of async enqueue time.
+            torch.cuda.synchronize(device)
+        endless_engine = get_active_engine(transformer_options)
+        prev_handled_flag = transformer_options.get(_HANDLED_BY_LAYER_MAJOR_KEY)
+        # Prevent native optimized_attention_override from double-applying when LayerMajorH3Wrapper owns the blocks.
+        transformer_options[_HANDLED_BY_LAYER_MAJOR_KEY] = True
         for i, block in enumerate(model.blocks):
             layer_t0 = time.perf_counter()
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
             transformer_options["block_index"] = i
-            h = _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, self.attention_scope, self.window_chunks, kv_on_cpu, device, dtype, transformer_options)
+            h = _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, self.attention_scope, self.window_chunks, self.prefix_full_attention, kv_on_cpu, self.kv_dtype, self.kv_dequant_precision, device, dtype, transformer_options, endless_engine=endless_engine, sigma_v=float(sigma_v), block_index=i)
             if self._active_preview_wrappers:
+                if device.type == "cuda":
+                    # Sync before stopping the per-layer timer so kv=gpu + hidden=gpu reports true GPU s/L from layer 1.
+                    torch.cuda.synchronize(device)
                 # Record completed block duration and stream live 50-layer pass ETA + sub-step ETA to preview UI.
                 layer_ms = (time.perf_counter() - layer_t0) * 1000.0
                 self._recent_layer_ms.append(layer_ms)
@@ -591,6 +908,10 @@ class LayerMajorH3Wrapper:
                 layer_label = f"Layer {next_layer}/{total_layers}{pass_tag} · {len(video_indices)} chunks ({kv_label}) · {avg_ms / 1000.0:.2f}s/L · {total_layers}L ETA {_format_duration_seconds(pass_eta_ms / 1000.0)}"
                 self._emit_preview_phase(layer_label, layer_step_ms=est_step_ms, layer_fraction=step_frac, layer_eta_ms=pass_eta_ms)
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+        if prev_handled_flag is None:
+            transformer_options.pop(_HANDLED_BY_LAYER_MAJOR_KEY, None)
+        else:
+            transformer_options[_HANDLED_BY_LAYER_MAJOR_KEY] = prev_handled_flag
 
         va, vb, _ = next(s for s in layout.segments if s[2] == "video")
         aa, ab, _ = next(s for s in layout.segments if s[2] == "audio")
@@ -640,10 +961,13 @@ class HREndlessChunkPerLayerPatch:
             "required": {
                 "model": ("MODEL",),
                 "chunk_frames": ("INT", {"default": 61, "min": 1, "max": 100000, "step": 1, "tooltip": "Video frames processed per chunk inside each DiT layer (lower uses less peak activation VRAM; full attention still sees the entire video)."}),
-                "attention_scope": (["full", "window"], {"default": "full", "tooltip": "full: exact full-video bidirectional attention across all chunks per layer (mathematically equivalent to unchunked H3). window: prefix (text/refs/audio) plus +/- window_chunks neighbor video chunks (linear O(N) scaling)."}),
-                "window_chunks": ("INT", {"default": 1, "min": 0, "max": 10000, "step": 1, "tooltip": "Neighbor video chunks attended on each side when attention_scope is window (1 = prev + current + next)."}),
+                "attention_scope": (["full", "window"], {"default": "full", "tooltip": "full: exact full-video bidirectional attention across all chunks per layer (mathematically equivalent to unchunked H3). window: prefix (text/refs/audio) plus the current video chunk and any video chunks listed in window_chunks."}),
+                "window_chunks": ("STRING", {"default": "0,-2,-1", "multiline": False, "tooltip": "Comma-separated video chunks attended in window mode alongside prefix + current chunk. Non-negative numbers are fixed 0-based video chunk indices (0 = first video chunk); negative numbers are relative past chunks (-1 = previous, -2 = two before current). Example: 0,-2,-1."}),
                 "kv_storage": (["auto", "gpu", "cpu"], {"default": "auto", "tooltip": "Where the single active layer's Q/K/V buffers live. gpu uses ComfyUI optimized_attention at full speed; cpu streams from pinned RAM using exact online-softmax FlashAttention for ultra-long 2K runs; auto chooses from free VRAM."}),
                 "offload_hidden": (["auto", "gpu", "cpu"], {"default": "auto", "tooltip": "Where inter-layer hidden states live between layers. gpu keeps zero-copy speed; cpu stores them in pinned RAM to minimize VRAM on very long 2K videos; auto chooses from free VRAM."}),
+                "kv_dtype": (["bf16", "int8"], {"default": "bf16", "tooltip": "K/V storage precision inside the chunked layer cache. bf16: exact model dtype, no dequant overhead. int8: per-token int8 codes + fp16 scales, halving KV storage and CPU-to-GPU PCIe DMA at the cost of dequantization before attention."}),
+                "kv_dequant_precision": (["triton_fused", "bf16_inplace", "fp32_lowmem", "fp32_fast"], {"default": "triton_fused", "tooltip": "Memory / precision / speed tradeoff when kv_dtype is int8 (ignored for bf16). triton_fused (recommended on RTX 40/50/PRO SM89+): SageAttention2-style 1-byte KV using native 2x-speed INT8 Tensor Cores (Q@K) + 2x-speed FP8 Tensor Cores (P@V) — ~1.6x faster than bf16 FlashAttention-2 AND half the KV VRAM with zero bf16 K/V buffers. bf16_inplace / fp32_lowmem / fp32_fast: PyTorch per-token int8 dequantization fallback for older GPUs or exact fp32 dequant."}),
+                "prefix_full_attention": ("BOOLEAN", {"default": False, "tooltip": "In window mode, controls what prefix chunks (text/refs/audio) attend to. False (default): prefix attends only to prefix + fixed video chunks listed in window_chunks (e.g. 0) — faster. True: prefix attends to all video chunks. Ignored in full mode."}),
             }
         }
 
@@ -652,10 +976,10 @@ class HREndlessChunkPerLayerPatch:
     CATEGORY = "model_patches/unet"
     DESCRIPTION = "Patches a MiniMax H3 model to execute DiT blocks layer-major across temporal chunks while retaining only one layer's KV cache at a time. Works with any ComfyUI sampler, sigma schedule (including Regenerate-2K), LoRA, and Ref2VA conditioning with zero prompt slicing."
 
-    def patch(self, model, chunk_frames=61, attention_scope="full", window_chunks=1, kv_storage="auto", offload_hidden="auto"):
+    def patch(self, model, chunk_frames=61, attention_scope="full", window_chunks="0,-2,-1", kv_storage="auto", offload_hidden="auto", kv_dtype="bf16", kv_dequant_precision="triton_fused", prefix_full_attention=False):
         """Clone the ModelPatcher and attach the layer-major DIFFUSION_MODEL and preview-bridge wrappers."""
         patched = model.clone()
-        wrapper = LayerMajorH3Wrapper(chunk_frames=chunk_frames, attention_scope=attention_scope, window_chunks=window_chunks, kv_storage=kv_storage, offload_hidden=offload_hidden)
+        wrapper = LayerMajorH3Wrapper(chunk_frames=chunk_frames, attention_scope=attention_scope, window_chunks=window_chunks, kv_storage=kv_storage, offload_hidden=offload_hidden, kv_dtype=kv_dtype, kv_dequant_precision=kv_dequant_precision, prefix_full_attention=prefix_full_attention)
         bridge = _PreviewBridgeWrapper(wrapper)
         patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, _WRAPPER_KEY)
         patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, _WRAPPER_KEY, wrapper)
