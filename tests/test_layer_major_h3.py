@@ -497,6 +497,59 @@ class LayerMajorH3Test(unittest.TestCase):
             self.assertLess((out_builder.float() - out_ref.float()).abs().mean().item(), 0.01)
             self.assertLess((out_single.float() - out_ref_1.float()).abs().mean().item(), 0.01)
 
+    def test_offloaded_bf16_lowvram_lora_not_reapplied_across_chunks(self):
+        """Offloaded BF16 blocks (signature=None) must apply in-place lowvram LoRA once per block, not N times across N chunks."""
+        import comfy.memory_management
+        mod = _load_module()
+        device = torch.device("cpu")
+        dtype = torch.bfloat16
+        base_w = torch.full((16, 8), 1.0, dtype=dtype, device=device)
+        delta_w = torch.full((16, 8), 0.25, dtype=dtype, device=device)
+
+        def _make_offloaded_block():
+            block = torch.nn.Sequential(comfy.ops.disable_weight_init.Linear(8, 16, bias=False, dtype=dtype, device=device))
+            lin = block[0]
+            with torch.no_grad():
+                lin.weight.copy_(base_w)
+            # Allocate a real aimdo-style gathered xfer_dest buffer holding the raw BF16 weight bytes.
+            geom = comfy.memory_management.tensors_to_geometries([lin.weight, lin.bias])
+            buf = torch.empty((comfy.memory_management.vram_aligned_size(geom),), dtype=torch.uint8, device=device)
+            view_w = comfy.memory_management.interpret_gathered_like(geom, buf)[0]
+            view_w.copy_(base_w)
+            lin._prefetch = {"signature": None, "resident": False, "xfer_dest": buf, "cast_dest": None, "cast_geometry": geom, "needs_cast": False}
+            calls = [0]
+
+            def _inplace_lora(w):
+                calls[0] += 1
+                # Mirrors comfy/weight_adapter/lora.py:283 (weight += lora_diff in-place!).
+                w += delta_w
+                return w
+
+            lin.weight_lowvram_function = _inplace_lora
+            return block, lin, calls
+
+        # Discriminating baseline: without our freeze helper, 8 chunk calls accumulate 8x LoRA in-place!
+        _, lin_bug, bug_calls = _make_offloaded_block()
+        for _ in range(8):
+            w_bug, _ = comfy.ops.resolve_cast_module_with_vbar(lin_bug, dtype, device, dtype, None, False)
+        self.assertEqual(bug_calls[0], 8)
+        self.assertAlmostEqual(w_bug.float().mean().item(), 1.0 + 8 * 0.25, places=3)
+
+        # With our fix: 8 chunk calls apply LoRA ONCE (W + 1*delta on every chunk) and restore temp views cleanly.
+        block_fix, lin_fix, fix_calls = _make_offloaded_block()
+        frozen = mod._freeze_block_offloaded_prefetches(block_fix, dtype, device)
+        self.assertEqual(len(frozen), 1)
+        self.assertEqual(fix_calls[0], 1)
+        try:
+            for _ in range(8):
+                w_fix, _ = comfy.ops.resolve_cast_module_with_vbar(lin_fix, dtype, device, dtype, None, False)
+                self.assertEqual(torch.max((w_fix.float() - (base_w.float() + delta_w.float())).abs()).item(), 0.0)
+        finally:
+            mod._release_block_offloaded_prefetches(frozen)
+        self.assertEqual(fix_calls[0], 1)
+        self.assertFalse(hasattr(lin_fix, "_v_weight"))
+        self.assertFalse(lin_fix._prefetch["resident"])
+
 
 if __name__ == "__main__":
     unittest.main()

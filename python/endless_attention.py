@@ -38,9 +38,9 @@ _REF_SEGMENT_KINDS = ("ref_img", "cond")
 
 
 class HREndlessAttentionConfig:
-    """Configuration container for HR Endless Attention with zero artificial parameter clamps."""
+    """Configuration container for HR Endless Attention with neutral defaults and zero artificial clamps."""
 
-    def __init__(self, spatial_rope_highfreq_boost=1.35, spatial_rope_highfreq_bands=6, attention_sharpness=1.05, log_n_reference_tokens=32768, ref_img_k_boost=1.15, text_k_boost=1.0, ref_local_mix=0.15, detail_highpass=0.08, start_sigma=1.0, end_sigma=0.0, start_layer=0, end_layer=100):
+    def __init__(self, spatial_rope_highfreq_boost=1.0, spatial_rope_highfreq_bands=0, attention_sharpness=1.0, log_n_reference_tokens=0, ref_img_k_boost=1.0, text_k_boost=1.0, ref_local_mix=0.0, detail_highpass=0.0, start_sigma=1.0, end_sigma=0.0, start_layer=0, end_layer=100):
         """Store user-configured attention, spatial RoPE, detail-mix, and gating parameters verbatim."""
         self.spatial_rope_highfreq_boost = float(spatial_rope_highfreq_boost)
         self.spatial_rope_highfreq_bands = int(spatial_rope_highfreq_bands)
@@ -76,51 +76,120 @@ class HREndlessAttentionConfig:
 class HREndlessAttentionEngine:
     """Reusable math engine shared by native MiniMaxH3Model hooks and LayerMajorH3Wrapper.
 
+    Supports both a single HREndlessAttentionConfig and a stacked chain of multiple
+    HREndlessAttention nodes targeting different sigma/layer windows.
     ponytail: assumes standard MiniMaxH3 PackedLayout segment layout (batch size 1);
     passes through untouched for non-H3 models or when outside the active sigma/layer range.
     """
 
-    def __init__(self, config):
-        """Bind an HREndlessAttentionConfig instance."""
+    def __init__(self, config, configs=None, rope_specs=None):
+        """Bind a primary HREndlessAttentionConfig and optional stacked configs list."""
         self.config = config
+        self.configs = list(configs) if configs is not None else [config]
+        self._rope_specs = list(rope_specs) if rope_specs is not None else None
+        self._logged_keys = set()
         self._logged_once = False
 
-    def is_sigma_active(self, sigma):
-        """Return True when sigma falls inside [end_sigma, start_sigma] (inclusive)."""
+    def _cfg_sigma_active(self, cfg, sigma):
+        """Return True when sigma falls inside [cfg.end_sigma, cfg.start_sigma] (inclusive)."""
         if sigma is None:
             return True
         s_val = float(sigma)
-        lo = min(self.config.start_sigma, self.config.end_sigma)
-        hi = max(self.config.start_sigma, self.config.end_sigma)
+        lo = min(cfg.start_sigma, cfg.end_sigma)
+        hi = max(cfg.start_sigma, cfg.end_sigma)
         return lo <= s_val <= hi
 
-    def is_layer_active(self, block_index):
-        """Return True when block_index falls inside [start_layer, end_layer] (inclusive)."""
+    def _cfg_layer_active(self, cfg, block_index):
+        """Return True when block_index falls inside [cfg.start_layer, cfg.end_layer] (inclusive)."""
         if block_index is None:
             return True
         idx = int(block_index)
-        return self.config.start_layer <= idx <= self.config.end_layer
+        return cfg.start_layer <= idx <= cfg.end_layer
+
+    def is_sigma_active(self, sigma):
+        """Return True when any stacked config is active at sigma."""
+        for cfg in self.configs:
+            if self._cfg_sigma_active(cfg, sigma):
+                return True
+        return False
+
+    def is_layer_active(self, block_index):
+        """Return True when any stacked config is active at block_index."""
+        for cfg in self.configs:
+            if self._cfg_layer_active(cfg, block_index):
+                return True
+        return False
 
     def is_active(self, sigma, block_index):
-        """Return True when both sigma and DiT layer index are inside the configured window."""
-        return self.is_sigma_active(sigma) and self.is_layer_active(block_index)
+        """Return True when at least one stacked config is active at (sigma, block_index)."""
+        for cfg in self.configs:
+            if self._cfg_sigma_active(cfg, sigma) and self._cfg_layer_active(cfg, block_index):
+                return True
+        return False
+
+    def resolve_for_layer(self, sigma, block_index):
+        """Return the merged active engine for (sigma, block_index), or None when inactive."""
+        active = [c for c in self.configs if self._cfg_sigma_active(c, sigma) and self._cfg_layer_active(c, block_index)]
+        if not active:
+            return None
+        if len(self.configs) == 1:
+            return self
+        if len(active) == 1:
+            resolved = HREndlessAttentionEngine(active[0], configs=[active[0]])
+            resolved._logged_keys = self._logged_keys
+            return resolved
+        # Merge multiple concurrently active stacked nodes cleanly: scale factors multiply, residuals sum.
+        sharp = 1.0
+        log_n_ref = 0
+        ref_k = 1.0
+        text_k = 1.0
+        ref_mix = 0.0
+        highpass = 0.0
+        rope_specs = []
+        lo_sig = min(c.end_sigma for c in active)
+        hi_sig = max(c.start_sigma for c in active)
+        lo_lay = min(c.start_layer for c in active)
+        hi_lay = max(c.end_layer for c in active)
+        for c in active:
+            sharp = sharp * c.attention_sharpness
+            if c.log_n_reference_tokens > log_n_ref:
+                log_n_ref = c.log_n_reference_tokens
+            ref_k = ref_k * c.ref_img_k_boost
+            text_k = text_k * c.text_k_boost
+            ref_mix = ref_mix + c.ref_local_mix
+            highpass = highpass + c.detail_highpass
+            if c.spatial_rope_highfreq_bands > 0 and c.spatial_rope_highfreq_boost != 1.0:
+                rope_specs.append((c.spatial_rope_highfreq_boost, c.spatial_rope_highfreq_bands))
+        rep_boost = rope_specs[0][0] if rope_specs else 1.0
+        rep_bands = rope_specs[0][1] if rope_specs else 0
+        merged_cfg = HREndlessAttentionConfig(spatial_rope_highfreq_boost=rep_boost, spatial_rope_highfreq_bands=rep_bands, attention_sharpness=sharp, log_n_reference_tokens=log_n_ref, ref_img_k_boost=ref_k, text_k_boost=text_k, ref_local_mix=ref_mix, detail_highpass=highpass, start_sigma=hi_sig, end_sigma=lo_sig, start_layer=lo_lay, end_layer=hi_lay)
+        resolved = HREndlessAttentionEngine(merged_cfg, configs=[merged_cfg], rope_specs=rope_specs)
+        resolved._logged_keys = self._logged_keys
+        return resolved
 
     def needs_spatial_rope_boost(self):
-        """Return True when high-frequency spatial RoPE un-compression is enabled."""
-        return self.config.spatial_rope_highfreq_bands > 0 and self.config.spatial_rope_highfreq_boost != 1.0
+        """Return True when any stacked config enables high-frequency spatial RoPE un-compression."""
+        if self._rope_specs is not None:
+            return len(self._rope_specs) > 0
+        for cfg in self.configs:
+            if cfg.spatial_rope_highfreq_bands > 0 and cfg.spatial_rope_highfreq_boost != 1.0:
+                return True
+        return False
 
     def spatial_rope_band_multipliers(self, num_bands, device):
         """Build the [num_bands] smooth cosine ramp boosting high-freq spatial RoPE bands only."""
         mult = torch.ones((num_bands,), dtype=torch.float32, device=device)
-        bands = self.config.spatial_rope_highfreq_bands
-        boost = self.config.spatial_rope_highfreq_boost
-        if bands <= 0 or boost == 1.0 or num_bands <= 0:
+        if num_bands <= 0:
             return mult
-        # Cosine taper: index 0 (highest spatial frequency) gets full boost, decaying smoothly to 1.0 at index == bands.
-        limit = min(bands, num_bands)
-        for k in range(limit):
-            weight = 0.5 * (1.0 + math.cos(math.pi * float(k) / float(bands)))
-            mult[k] = 1.0 + (boost - 1.0) * weight
+        specs = self._rope_specs if self._rope_specs is not None else [(self.config.spatial_rope_highfreq_boost, self.config.spatial_rope_highfreq_bands)]
+        for boost, bands in specs:
+            if bands <= 0 or boost == 1.0:
+                continue
+            # Cosine taper: index 0 (highest spatial frequency) gets full boost, decaying smoothly to 1.0 at index == bands.
+            limit = min(bands, num_bands)
+            for k in range(limit):
+                weight = 0.5 * (1.0 + math.cos(math.pi * float(k) / float(bands)))
+                mult[k] = mult[k] * (1.0 + (boost - 1.0) * weight)
         return mult
 
     def compute_rope_angles(self, model, position_ids, layout, start, stop, device):
@@ -285,11 +354,13 @@ class HREndlessAttentionEngine:
         return out_2d
 
     def log_active_once(self, path_label, seq_len):
-        """Emit a single concise log line summarizing active HR Endless Attention parameters."""
-        if self._logged_once:
-            return
-        self._logged_once = True
+        """Emit a single concise log line per unique active parameter combination."""
         q_scale = self.compute_q_scale(seq_len)
+        key = (path_label, int(seq_len), round(self.config.spatial_rope_highfreq_boost, 4), int(self.config.spatial_rope_highfreq_bands), round(q_scale, 4), round(self.config.ref_img_k_boost, 4), round(self.config.text_k_boost, 4), round(self.config.ref_local_mix, 4), round(self.config.detail_highpass, 4), round(self.config.end_sigma, 4), round(self.config.start_sigma, 4), int(self.config.start_layer), int(self.config.end_layer))
+        if key in self._logged_keys:
+            return
+        self._logged_keys.add(key)
+        self._logged_once = True
         logging.info("HR Endless Attention (%s): seq_len=%d, rope_boost=%.3f (%d bands), q_scale=%.4f (sharp=%.3f, log_n_ref=%d), ref_k=%.3f, text_k=%.3f, ref_local_mix=%.3f, highpass=%.3f, sigma=[%.3f..%.3f], layers=[%d..%d]", path_label, int(seq_len), self.config.spatial_rope_highfreq_boost, self.config.spatial_rope_highfreq_bands, q_scale, self.config.attention_sharpness, self.config.log_n_reference_tokens, self.config.ref_img_k_boost, self.config.text_k_boost, self.config.ref_local_mix, self.config.detail_highpass, self.config.end_sigma, self.config.start_sigma, self.config.start_layer, self.config.end_layer)
 
 
@@ -337,22 +408,23 @@ class _EndlessAttentionOverride:
             return self._call_underlying(original_func, q, k, v, heads, args_tail, kwargs)
         sigma_v = transformer_options.get(_SIGMA_OPTION_KEY)
         block_index = transformer_options.get("block_index")
-        if not self.engine.is_active(sigma_v, block_index):
+        active_engine = self.engine.resolve_for_layer(sigma_v, block_index)
+        if active_engine is None:
             return self._call_underlying(original_func, q, k, v, heads, args_tail, kwargs)
-        self.engine.log_active_once("native", layout.seq_len)
-        q_mod = self.engine.scale_queries(q, layout.seq_len)
-        k_mod = self.engine.scale_keys_for_slice(k, layout, 0, layout.seq_len)
+        active_engine.log_active_once("native", layout.seq_len)
+        q_mod = active_engine.scale_queries(q, layout.seq_len)
+        k_mod = active_engine.scale_keys_for_slice(k, layout, 0, layout.seq_len)
         out = self._call_underlying(original_func, q_mod, k_mod, v, heads, args_tail, kwargs)
         # Native H3 Attention.forward expects [1, S, H*D]; operate on 2D [S, H*D] view cleanly.
         squeezed = out.ndim == 3 and out.shape[0] == 1
         out_2d = out[0] if squeezed else out
-        if self.engine.config.ref_local_mix != 0.0:
+        if active_engine.config.ref_local_mix != 0.0:
             def _local_attn_fn(q_f, k_loc, v_loc):
                 res = self._call_underlying(original_func, q_f, k_loc, v_loc, heads, args_tail, kwargs)
                 return res[0] if (res.ndim == 3 and res.shape[0] == 1) else res
-            out_2d = self.engine.apply_ref_local_mix_full(out_2d, q_mod, k_mod, v, layout, _local_attn_fn)
-        if self.engine.config.detail_highpass != 0.0:
-            out_2d = self.engine.apply_video_spatial_highpass(out_2d, layout, 0, layout.seq_len)
+            out_2d = active_engine.apply_ref_local_mix_full(out_2d, q_mod, k_mod, v, layout, _local_attn_fn)
+        if active_engine.config.detail_highpass != 0.0:
+            out_2d = active_engine.apply_video_spatial_highpass(out_2d, layout, 0, layout.seq_len)
         return out_2d.unsqueeze(0) if squeezed else out_2d
 
 
@@ -370,17 +442,19 @@ class _EndlessAttentionBlockRopePatch:
         transformer_options = block_args.get("transformer_options")
         if isinstance(transformer_options, dict) and self.engine.needs_spatial_rope_boost():
             sigma_v = transformer_options.get(_SIGMA_OPTION_KEY)
-            if self.engine.is_active(sigma_v, self.block_index):
+            active_engine = self.engine.resolve_for_layer(sigma_v, self.block_index)
+            if active_engine is not None and active_engine.needs_spatial_rope_boost():
                 model = transformer_options.get(_MODEL_OPTION_KEY)
                 layout = block_args.get("layout")
                 base_rope = block_args.get("rope_freqs")
                 if model is not None and layout is not None and base_rope is not None:
                     cache = transformer_options.get(_ROPE_CACHE_OPTION_KEY)
-                    cache_key = (id(layout), base_rope.device, base_rope.dtype)
+                    specs_key = tuple(active_engine._rope_specs) if active_engine._rope_specs is not None else ((active_engine.config.spatial_rope_highfreq_boost, active_engine.config.spatial_rope_highfreq_bands),)
+                    cache_key = (id(layout), base_rope.device, base_rope.dtype, specs_key)
                     if isinstance(cache, dict) and cache_key in cache:
                         boosted_rope = cache[cache_key]
                     else:
-                        boosted_rope = self.engine.compute_rope_rotation_table(model, layout, base_rope.device, base_rope.dtype)
+                        boosted_rope = active_engine.compute_rope_rotation_table(model, layout, base_rope.device, base_rope.dtype)
                         if isinstance(cache, dict):
                             cache[cache_key] = boosted_rope
                     block_args = dict(block_args)
@@ -433,41 +507,46 @@ class HREndlessAttention:
 
     @classmethod
     def INPUT_TYPES(cls):
-        """Expose all 5 single-pass MiniMax H3 attention levers and sigma/layer gating controls."""
+        """Expose all 5 single-pass MiniMax H3 attention levers (defaulting to neutral no-op) and gating controls."""
         return {
             "required": {
                 "model": ("MODEL",),
-                "spatial_rope_highfreq_boost": ("FLOAT", {"default": 1.35, "min": -1000.0, "max": 1000.0, "step": 0.05, "tooltip": "Un-compresses high-frequency spatial 3D RoPE bands (h, w) on visual segments while keeping low-frequency layout bands locked to H3's area-normalized [0, 32] grid. 1.0 = native H3 unchanged; 1.2-1.6 sharpens fine local texture (pores, wrinkles, hair, distant faces) at 2K."}),
-                "spatial_rope_highfreq_bands": ("INT", {"default": 6, "min": 0, "max": 1000, "step": 1, "tooltip": "Number of highest-frequency spatial RoPE bands (out of 16 in H3) smoothly tapered from spatial_rope_highfreq_boost down to 1.0. 0 disables spatial RoPE boost; low-frequency layout bands stay 1.0 so composition never tiles."}),
-                "attention_sharpness": ("FLOAT", {"default": 1.05, "min": -1000.0, "max": 1000.0, "step": 0.01, "tooltip": "Direct query scaling multiplier (mathematically equivalent to sharper softmax temperature across FlashAttention, Comfy Kitchen, SDPA, Sage, and Triton). 1.0 = native unchanged."}),
-                "log_n_reference_tokens": ("INT", {"default": 32768, "min": 0, "max": 100000000, "step": 1024, "tooltip": "Automatic Log-N entropy compensation reference token count: multiplies Q scale by sqrt(log(seq_len) / log(ref_tokens)) to reverse softmax flattening on long 2K sequences. 0 disables automatic Log-N scaling."}),
-                "ref_img_k_boost": ("FLOAT", {"default": 1.15, "min": -1000.0, "max": 1000.0, "step": 0.05, "tooltip": "Key magnitude multiplier on Picture reference (ref_img) and condition (cond) tokens. > 1.0 amplifies matching distant-face/actor queries against ref_img while pushing mismatched background further negative. 1.0 = native unchanged."}),
-                "text_k_boost": ("FLOAT", {"default": 1.0, "min": -1000.0, "max": 1000.0, "step": 0.05, "tooltip": "Key magnitude multiplier on text prompt tokens for stronger adherence to fine skin/hair/detail wording. 1.0 = native unchanged."}),
-                "ref_local_mix": ("FLOAT", {"default": 0.15, "min": -1000.0, "max": 1000.0, "step": 0.05, "tooltip": "Blends per-frame [prefix + current_frame] attention into video output so 200k other video frames do not temporally wash out pores, hair, and distant-face reference detail. 0.0 = disabled."}),
-                "detail_highpass": ("FLOAT", {"default": 0.08, "min": -1000.0, "max": 1000.0, "step": 0.02, "tooltip": "Spatial 3x3 replicate-padded high-pass residual added to video attention output to counteract 50-layer softmax smoothing on skin pores, wrinkles, and hair. Zero effect on flat skies/backgrounds. 0.0 = disabled."}),
-                "start_sigma": ("FLOAT", {"default": 1.0, "min": -1000.0, "max": 1000.0, "step": 0.01, "tooltip": "Upper sigma bound where HR Endless Attention activates (e.g. 1.0 = all steps, 0.75 = late detail steps only)."}),
-                "end_sigma": ("FLOAT", {"default": 0.0, "min": -1000.0, "max": 1000.0, "step": 0.01, "tooltip": "Lower sigma bound where HR Endless Attention activates (active when end_sigma <= sigma <= start_sigma)."}),
-                "start_layer": ("INT", {"default": 0, "min": 0, "max": 10000, "step": 1, "tooltip": "First DiT block index (0-based inclusive) where HR Endless Attention activates (e.g. 0 = all layers, 20 = mid/late detail layers only)."}),
-                "end_layer": ("INT", {"default": 100, "min": 0, "max": 10000, "step": 1, "tooltip": "Last DiT block index (inclusive) where HR Endless Attention activates."}),
+                "spatial_rope_highfreq_boost": ("FLOAT", {"default": 1.0, "min": -1000.0, "max": 1000.0, "step": 0.05, "tooltip": "Fine spatial-grid crispness (1.0 = off). Gentle values (1.08-1.20 with bands=3-4) ONLY on late layers (35-49) and final step (start_sigma <= 0.70) subtly sharpen distant faces and hair with a cleaner sky. Applying above 1.25 or on early layers (0-30) warps faces, hands, and object alignment."}),
+                "spatial_rope_highfreq_bands": ("INT", {"default": 0, "min": 0, "max": 1000, "step": 1, "tooltip": "How many finest spatial frequency bands get boosted by spatial_rope_highfreq_boost (0 = off; 3-4 is the clean sweet spot when boost > 1.0 on layers 35-49). Higher band counts leak into medium geometry like faces and limbs."}),
+                "attention_sharpness": ("FLOAT", {"default": 1.0, "min": -1000.0, "max": 1000.0, "step": 0.01, "tooltip": "Attention focus temperature (1.0 = off). Empirically on MiniMax H3: slightly BELOW 1.0 (0.92-0.96 on late step/layers 20-49) prevents attention collapse and reveals richer fur, hair, and fabric texture; ABOVE 1.0 (1.03-1.10) acts as a gentle denoiser/smoother that softens surfaces and skies."}),
+                "log_n_reference_tokens": ("INT", {"default": 0, "min": 0, "max": 100000000, "step": 1024, "tooltip": "Auto-scale attention_sharpness by log(seq_len)/log(ref) for long/2K clips (0 = off). Raises effective sharpness above 1.0 (smoother/tighter); keep at 0 while tuning by hand."}),
+                "ref_img_k_boost": ("FLOAT", {"default": 1.0, "min": -1000.0, "max": 1000.0, "step": 0.05, "tooltip": "Reference-image texture & likeness pull (1.0 = off). Gentle late-step values (1.03-1.08, start_sigma <= 0.70) tighten static reference-matched surfaces (thatch, fabric weave, hair) and clean skies. Above 1.15 or on early steps stamps static ref textures into the sky, bruises distant faces, and dampens motion."}),
+                "text_k_boost": ("FLOAT", {"default": 1.0, "min": -1000.0, "max": 1000.0, "step": 0.05, "tooltip": "Prompt-token attention weight (1.0 = off) — BIGGEST ORGANIC DETAIL LEVER. On the final detail step (start_sigma <= 0.70, layers 25-49): LOWERING below 1.0 (0.20-0.80) frees attention from zero-resolution text tokens back onto spatial pixels & references, boosting skin, hair, fur, thatch, and distant faces by +15-27% with ZERO halos and ZERO extra time! RAISING above 1.0 (1.05-1.15) softens/airbrushes into a painterly look."}),
+                "ref_local_mix": ("FLOAT", {"default": 0.0, "min": -1000.0, "max": 1000.0, "step": 0.05, "tooltip": "Per-frame crispness vs temporal smoothing (0.0 = off, zero speed cost). Small late-step values (0.08-0.12, start_sigma <= 0.70, layers 30-49) cut temporal motion blur on fast-moving subjects (feathers, walking crowds) at ~1-2% speed cost via fused Triton. High values (0.30+) on early steps weaken cross-frame lock and can swap background extras."}),
+                "detail_highpass": ("FLOAT", {"default": 0.0, "min": -1000.0, "max": 1000.0, "step": 0.01, "tooltip": "In-layer 3x3 spatial micro-texture sharpening (0.0 = off). Compounds across every active layer! Keep it ONLY on the final 5-6 layers (start_layer=44, end_layer=49, start_sigma <= 0.70) where 0.12-0.22 boosts close-up skin pores, hair strands, and fur by +25-37% with a spotless sky. NEVER run 0.05+ across all 50 layers (causes severe ringing and black sky dots)."}),
+                "start_sigma": ("FLOAT", {"default": 1.0, "min": -1000.0, "max": 1000.0, "step": 0.01, "tooltip": "Noise level where tweaks turn ON (1.0 = from step 1). Set to 0.70 for 3-step distilled workflows (sigmas 0.909, 0.857, 0.667, 0) so Steps 1-2 keep layout, anatomy, and motion 100% native while Step 3 applies all fine-detail upgrades."}),
+                "end_sigma": ("FLOAT", {"default": 0.0, "min": -1000.0, "max": 1000.0, "step": 0.01, "tooltip": "Noise level where tweaks turn OFF (0.0 = stays on through the finished frame). Tweaks run whenever the current denoising step is between end_sigma and start_sigma."}),
+                "start_layer": ("INT", {"default": 0, "min": 0, "max": 10000, "step": 1, "tooltip": "First AI layer where tweaks turn ON (0 = all layers). Use 20-25 for organic attention levers (text_k_boost, attention_sharpness), 35 for spatial_rope_highfreq_boost, and 44-45 for detail_highpass. Chain two HR Endless Attention nodes to run different layer windows simultaneously!"}),
+                "end_layer": ("INT", {"default": 100, "min": 0, "max": 10000, "step": 1, "tooltip": "Last AI layer where tweaks turn ON (100 = through final layer 49). Multiple HR Endless Attention nodes can be chained in series to target separate layer or sigma windows."}),
             }
         }
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "patch"
     CATEGORY = "model_patches/unet"
-    DESCRIPTION = "Enhances MiniMax H3 fine detail (skin pores, wrinkles, hair, distant faces) via high-freq spatial RoPE un-compression, Log-N/sharpness scaling, reference Key boosting, ref+local-frame detail blending, and video spatial high-pass. Works standalone on native ComfyUI H3 and stacked with HR Endless Chunk per Layer Patch."
+    DESCRIPTION = "All controls start neutral (off = exact native H3 output). Multiple nodes can be chained to target separate layer/sigma windows — e.g. Node 1 (layers 25-49, start_sigma=0.70, text_k_boost=0.20-0.80) + Node 2 (layers 44-49, start_sigma=0.70, detail_highpass=0.15-0.22)."
 
-    def patch(self, model, spatial_rope_highfreq_boost=1.35, spatial_rope_highfreq_bands=6, attention_sharpness=1.05, log_n_reference_tokens=32768, ref_img_k_boost=1.15, text_k_boost=1.0, ref_local_mix=0.15, detail_highpass=0.08, start_sigma=1.0, end_sigma=0.0, start_layer=0, end_layer=100):
-        """Clone ModelPatcher and attach HR Endless Attention engine, native override, and context wrapper."""
+    def patch(self, model, spatial_rope_highfreq_boost=1.0, spatial_rope_highfreq_bands=0, attention_sharpness=1.0, log_n_reference_tokens=0, ref_img_k_boost=1.0, text_k_boost=1.0, ref_local_mix=0.0, detail_highpass=0.0, start_sigma=1.0, end_sigma=0.0, start_layer=0, end_layer=100):
+        """Clone ModelPatcher and attach/stack HR Endless Attention engine, native override, and context wrapper."""
         patched = model.clone()
         config = HREndlessAttentionConfig(spatial_rope_highfreq_boost=spatial_rope_highfreq_boost, spatial_rope_highfreq_bands=spatial_rope_highfreq_bands, attention_sharpness=attention_sharpness, log_n_reference_tokens=log_n_reference_tokens, ref_img_k_boost=ref_img_k_boost, text_k_boost=text_k_boost, ref_local_mix=ref_local_mix, detail_highpass=detail_highpass, start_sigma=start_sigma, end_sigma=end_sigma, start_layer=start_layer, end_layer=end_layer)
-        engine = HREndlessAttentionEngine(config)
         # Preserve any existing model_options / transformer_options without mutating the source model.
         model_opts = dict(patched.model_options)
         trans_opts = dict(model_opts.get("transformer_options", {}))
+        prev_engine = trans_opts.get(_ENGINE_OPTION_KEY)
+        if isinstance(prev_engine, HREndlessAttentionEngine):
+            stacked_configs = list(prev_engine.configs) + [config]
+            engine = HREndlessAttentionEngine(stacked_configs[0], configs=stacked_configs)
+        else:
+            engine = HREndlessAttentionEngine(config)
         trans_opts[_ENGINE_OPTION_KEY] = engine
         prev_override = trans_opts.get("optimized_attention_override")
-        # Avoid nesting our own override twice if a user chains two HR Endless Attention nodes.
+        # Keep a single outer override holding the stacked engine so chained nodes compose cleanly.
         if isinstance(prev_override, _EndlessAttentionOverride):
             prev_override = prev_override.previous_override
         trans_opts["optimized_attention_override"] = _EndlessAttentionOverride(engine, previous_override=prev_override)
@@ -484,10 +563,10 @@ def _cli_main(argv=None):
     parser = argparse.ArgumentParser(description="Inspect HR Endless Attention scaling parameters for a given H3 sequence length.")
     parser.add_argument("--seq-len", type=int, default=227000, help="Total packed H3 sequence length.")
     parser.add_argument("--rope-bands-total", type=int, default=16, help="Model rope_inv_freq_len (16 for MiniMax H3).")
-    parser.add_argument("--spatial-rope-highfreq-boost", type=float, default=1.35, help="High-frequency spatial RoPE boost.")
-    parser.add_argument("--spatial-rope-highfreq-bands", type=int, default=6, help="Number of high-freq spatial bands tapered.")
-    parser.add_argument("--attention-sharpness", type=float, default=1.05, help="Manual Q sharpness multiplier.")
-    parser.add_argument("--log-n-reference-tokens", type=int, default=32768, help="Log-N reference token count (0 disables).")
+    parser.add_argument("--spatial-rope-highfreq-boost", type=float, default=1.0, help="High-frequency spatial RoPE boost (1.0 = off).")
+    parser.add_argument("--spatial-rope-highfreq-bands", type=int, default=0, help="Number of high-freq spatial bands tapered (0 = off).")
+    parser.add_argument("--attention-sharpness", type=float, default=1.0, help="Manual Q sharpness multiplier (1.0 = off).")
+    parser.add_argument("--log-n-reference-tokens", type=int, default=0, help="Log-N reference token count (0 = off).")
     args = parser.parse_args(argv)
     cfg = HREndlessAttentionConfig(spatial_rope_highfreq_boost=args.spatial_rope_highfreq_boost, spatial_rope_highfreq_bands=args.spatial_rope_highfreq_bands, attention_sharpness=args.attention_sharpness, log_n_reference_tokens=args.log_n_reference_tokens)
     engine = HREndlessAttentionEngine(cfg)

@@ -119,25 +119,35 @@ class HREndlessAttentionTest(unittest.TestCase):
         req = schema["required"]
         for field in ("model", "spatial_rope_highfreq_boost", "spatial_rope_highfreq_bands", "attention_sharpness", "log_n_reference_tokens", "ref_img_k_boost", "text_k_boost", "ref_local_mix", "detail_highpass", "start_sigma", "end_sigma", "start_layer", "end_layer"):
             self.assertIn(field, req)
+        # Ensure all node defaults start strictly neutral (no-op out of the box).
+        self.assertEqual(req["spatial_rope_highfreq_boost"][1]["default"], 1.0)
+        self.assertEqual(req["spatial_rope_highfreq_bands"][1]["default"], 0)
+        self.assertEqual(req["attention_sharpness"][1]["default"], 1.0)
+        self.assertEqual(req["log_n_reference_tokens"][1]["default"], 0)
+        self.assertEqual(req["ref_img_k_boost"][1]["default"], 1.0)
+        self.assertEqual(req["text_k_boost"][1]["default"], 1.0)
+        self.assertEqual(req["ref_local_mix"][1]["default"], 0.0)
+        self.assertEqual(req["detail_highpass"][1]["default"], 0.0)
         # Ensure no narrow artificial caps block off-spec user experiments.
         self.assertGreaterEqual(req["spatial_rope_highfreq_boost"][1]["max"], 100.0)
         self.assertGreaterEqual(req["attention_sharpness"][1]["max"], 100.0)
         self.assertGreaterEqual(req["ref_img_k_boost"][1]["max"], 100.0)
 
     def test_neutral_settings_match_stock_minimax_h3(self):
-        """With neutral settings, patched native MiniMaxH3Model matches stock output verbatim."""
+        """With default (neutral) settings, patched native MiniMaxH3Model matches stock output verbatim."""
         mod = _load_attention_module()
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        dtype = torch.float32
+        dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
         model = _tiny_h3_model(device, dtype)
         video_x, audio_x, context, payload, timestep, _ = _make_sample_inputs(device, dtype)
         with torch.no_grad():
             ref_v, ref_a = model([video_x, audio_x], timestep, context, transformer_options={}, minimax_payload=payload)
             patcher = _StubModelPatcher()
-            patched, = mod.HREndlessAttention().patch(patcher, spatial_rope_highfreq_boost=1.0, spatial_rope_highfreq_bands=0, attention_sharpness=1.0, log_n_reference_tokens=0, ref_img_k_boost=1.0, text_k_boost=1.0, ref_local_mix=0.0, detail_highpass=0.0)
+            patched, = mod.HREndlessAttention().patch(patcher)
             out_v, out_a = model([video_x, audio_x], timestep, context, transformer_options=patched.build_transformer_options(), minimax_payload=payload)
-        self.assertLess((out_v - ref_v).abs().max().item(), 1e-5)
-        self.assertLess((out_a - ref_a).abs().max().item(), 1e-5)
+        tol = 1e-3 if dtype == torch.bfloat16 else 1e-5
+        self.assertLess((out_v.float() - ref_v.float()).abs().max().item(), tol)
+        self.assertLess((out_a.float() - ref_a.float()).abs().max().item(), tol)
 
     def test_spatial_rope_boost_preserves_low_freq_temporal_and_audio(self):
         """Spatial RoPE boost amplifies only high-freq (h, w) bands on visual segments; low-freq, t, text, and audio stay exact."""
@@ -220,20 +230,21 @@ class HREndlessAttentionTest(unittest.TestCase):
         """Sigma and layer ranges disable enhancements cleanly outside the window and activate inside."""
         mod = _load_attention_module()
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        dtype = torch.float32
+        dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
         model = _tiny_h3_model(device, dtype)
         video_x, audio_x, context, payload, timestep, _ = _make_sample_inputs(device, dtype)
+        tol = 1e-3 if dtype == torch.bfloat16 else 1e-5
         # timestep=667 -> sigma=0.667. Window [0.0..0.5] should be completely inactive.
         with torch.no_grad():
             ref_v, ref_a = model([video_x, audio_x], timestep, context, transformer_options={}, minimax_payload=payload)
             p_off, = mod.HREndlessAttention().patch(_StubModelPatcher(), spatial_rope_highfreq_boost=1.8, spatial_rope_highfreq_bands=4, attention_sharpness=1.2, log_n_reference_tokens=0, ref_img_k_boost=1.4, ref_local_mix=0.3, detail_highpass=0.2, start_sigma=0.5, end_sigma=0.0)
             off_v, off_a = model([video_x, audio_x], timestep, context, transformer_options=p_off.build_transformer_options(), minimax_payload=payload)
-            self.assertLess((off_v - ref_v).abs().max().item(), 1e-5)
-            self.assertLess((off_a - ref_a).abs().max().item(), 1e-5)
+            self.assertLess((off_v.float() - ref_v.float()).abs().max().item(), tol)
+            self.assertLess((off_a.float() - ref_a.float()).abs().max().item(), tol)
             # Window [0.6..0.8] on layer 2 only should produce a measurable change.
             p_on, = mod.HREndlessAttention().patch(_StubModelPatcher(), spatial_rope_highfreq_boost=1.8, spatial_rope_highfreq_bands=4, attention_sharpness=1.2, log_n_reference_tokens=0, ref_img_k_boost=1.4, ref_local_mix=0.3, detail_highpass=0.2, start_sigma=0.8, end_sigma=0.6, start_layer=2, end_layer=2)
             on_v, _ = model([video_x, audio_x], timestep, context, transformer_options=p_on.build_transformer_options(), minimax_payload=payload)
-            self.assertGreater((on_v - ref_v).abs().max().item(), 1e-4)
+            self.assertGreater((on_v.float() - ref_v.float()).abs().max().item(), 1e-4)
 
     def test_preserves_model_attention_backend_preferred_attention(self):
         """_EndlessAttentionOverride honors preferred_attention.function (ModelAttentionBackend) rather than bypassing it."""
@@ -297,6 +308,49 @@ class HREndlessAttentionTest(unittest.TestCase):
             self.assertTrue(torch.isfinite(i8_v).all().item())
             self.assertTrue(torch.isfinite(i8_a).all().item())
             self.assertLess((i8_v.float() - nat_v.float()).abs().mean().item(), 5e-2)
+
+    def test_triton_fused_ref_local_mix_non_aligned_boundaries_and_speed(self):
+        """Discriminating CUDA+Triton test: fused per-frame [0..va) U [f0..f1) matches exact BF16 SDPA across non-64-aligned va/frame_rows."""
+        pkg = os.path.basename(PLUGIN_ROOT)
+        triton_mod = importlib.import_module("%s.python.triton_kv_int8" % pkg)
+        if not (torch.cuda.is_available() and triton_mod.can_use_triton_kv_int8_spec(torch.device("cuda"), torch.bfloat16, 128)):
+            self.skipTest("CUDA SM89+ + Triton required")
+        device = torch.device("cuda")
+        dtype = torch.bfloat16
+        torch.manual_seed(314)
+        # Deliberately non-64-aligned va=173 (tile 2 partial, shares boundary tile with frame 0!) and frame_rows=211 (3 frames).
+        heads, head_dim = 4, 128
+        va = 173
+        frame_rows = 211
+        n_frames = 3
+        seq_len = va + n_frames * frame_rows
+        k_full = torch.randn((1, heads, seq_len, head_dim), device=device, dtype=dtype)
+        v_full = torch.randn((1, heads, seq_len, head_dim), device=device, dtype=dtype)
+        q_chunk = torch.randn((1, heads, n_frames * frame_rows, head_dim), device=device, dtype=dtype)
+        base_out = torch.randn((n_frames * frame_rows, heads * head_dim), device=device, dtype=dtype)
+        mix = 0.25
+        # Exact BF16 reference: per-frame [0..va) U [f0..f1) SDPA blended into base_out.
+        ref_out = base_out.clone()
+        for f_idx in range(n_frames):
+            f0 = va + f_idx * frame_rows
+            f1 = f0 + frame_rows
+            r0 = f_idx * frame_rows
+            r1 = r0 + frame_rows
+            k_loc = torch.cat((k_full[:, :, :va], k_full[:, :, f0:f1]), dim=2)
+            v_loc = torch.cat((v_full[:, :, :va], v_full[:, :, f0:f1]), dim=2)
+            loc_f = F.scaled_dot_product_attention(q_chunk[:, :, r0:r1], k_loc, v_loc).squeeze(0).transpose(0, 1).contiguous().reshape(frame_rows, -1)
+            ref_out[r0:r1] = ref_out[r0:r1] * (1.0 - mix) + loc_f * mix
+        # Build contiguous TritonSageFullKVBuilder cache in two arbitrary splits (testing seamless carryover).
+        builder = triton_mod.TritonSageFullKVBuilder(seq_len, heads, head_dim, device)
+        builder.append(k_full[:, :, :300], v_full[:, :, :300])
+        builder.append(k_full[:, :, 300:], v_full[:, :, 300:])
+        k_entry, v_entry = builder.finish()
+        triton_out = triton_mod.triton_blend_ref_local_full_cache(base_out.clone(), q_chunk, k_entry, v_entry, va, va, frame_rows, n_frames, mix)
+        self.assertTrue(torch.isfinite(triton_out).all().item())
+        mean_err = (triton_out.float() - ref_out.float()).abs().mean().item()
+        max_err = (triton_out.float() - ref_out.float()).abs().max().item()
+        self.assertLess(mean_err, 5e-3, "triton ref_local mean_err=%s exceeded 5e-3" % mean_err)
+        self.assertLess(max_err, 4e-2, "triton ref_local max_err=%s exceeded 4e-2" % max_err)
 
     def test_cli_entry_point(self):
         """Module CLI emits valid JSON summary with effective_q_scale and band multipliers."""

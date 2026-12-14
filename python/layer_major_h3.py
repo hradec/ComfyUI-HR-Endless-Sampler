@@ -13,14 +13,18 @@ import time
 import torch
 import torch.nn.functional as F
 
+import comfy.float
 import comfy.ldm.common_dit
 import comfy.ldm.minimax.model as h3_model
+import comfy.memory_management
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.patcher_extension
+import comfy.utils
 from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
+from comfy.quant_ops import QuantizedTensor
 from .endless_attention import _HANDLED_BY_LAYER_MAJOR_KEY, get_active_engine
-from .triton_kv_int8 import TritonSageFullKVBuilder, can_use_triton_kv_int8, can_use_triton_kv_int8_spec, triton_flash_attn_int8_chunks, triton_quantize_k_int8, triton_quantize_v_fp8
+from .triton_kv_int8 import TritonSageFullKVBuilder, can_use_triton_kv_int8, can_use_triton_kv_int8_spec, triton_blend_ref_local_full_cache, triton_flash_attn_int8_chunks, triton_quantize_k_int8, triton_quantize_v_fp8
 
 
 # Default ~4 GiB GPU workspace headroom used only when kv_storage or offload_hidden is "auto".
@@ -511,6 +515,11 @@ def _blend_chunk_ref_local_mix(attn_out, q_gpu, layout, chunk_start, chunk_stop,
     hi = min(vb, int(chunk_stop))
     if lo >= hi:
         return attn_out
+    # Fast fused SM89 INT8-K + FP8-VT single-launch path for full contiguous Triton cache (zero dequant, zero extra output buffer).
+    chunk_len = int(chunk_stop) - int(chunk_start)
+    if use_full_triton_sage and can_use_triton_kv_int8(q_gpu) and int(chunk_start) >= va and int(chunk_stop) <= vb and (chunk_len % frame_rows == 0):
+        n_frames = chunk_len // frame_rows
+        return triton_blend_ref_local_full_cache(attn_out, q_gpu, k_chunks[0], v_chunks[0], va, int(chunk_start), frame_rows, n_frames, mix)
     out_2d = attn_out.clone()
     keep = 1.0 - mix
     first_frame = (lo - va) // frame_rows
@@ -571,6 +580,79 @@ def _blend_chunk_ref_local_mix(attn_out, q_gpu, layout, chunk_start, chunk_stop,
     return out_2d
 
 
+def _freeze_block_offloaded_prefetches(block, dtype, device):
+    """Apply lowvram LoRA patches ONCE per offloaded BF16 submodule before chunked execution.
+
+    ComfyUI's resolve_cast_module_with_vbar leaves prefetch['resident']=False when a streamed
+    block spills out of VBAR (signature is None). For plain BF16 weights, to_dequant() is a
+    zero-copy no-op returning the raw xfer_dest view, and LoRA's calculate_weight mutates that
+    buffer in-place (weight += lora_diff) on every chunk call — accumulating N*LoRA across N
+    chunks. Resolving once per block into s._v_weight with resident=True fixes the corruption
+    and avoids N-1 redundant LoRA matmuls per block.
+    """
+    frozen = []
+    for sub in block.modules():
+        prefetch = getattr(sub, "_prefetch", None)
+        if not isinstance(prefetch, dict) or prefetch.get("resident", False) or prefetch.get("signature") is not None:
+            continue
+        w_fn = getattr(sub, "weight_lowvram_function", None)
+        b_fn = getattr(sub, "bias_lowvram_function", None)
+        if w_fn is None and b_fn is None:
+            continue
+        xfer_dest = prefetch.get("xfer_dest")
+        cast_geometry = prefetch.get("cast_geometry")
+        if xfer_dest is None or cast_geometry is None:
+            continue
+        # Mirror resolve_cast_module_with_vbar's cast_dest handling when pre-cast dtype differs.
+        if prefetch.get("needs_cast", False):
+            cast_dest = prefetch.get("cast_dest")
+            if cast_dest is None:
+                cast_dest = torch.empty((comfy.memory_management.vram_aligned_size(cast_geometry),), dtype=torch.uint8, device=device)
+            for pre_cast, post_cast in zip(comfy.memory_management.interpret_gathered_like([sub.weight, sub.bias], xfer_dest), comfy.memory_management.interpret_gathered_like(cast_geometry, cast_dest)):
+                if post_cast is not None:
+                    post_cast.copy_(pre_cast)
+            xfer_dest = cast_dest
+        params = comfy.memory_management.interpret_gathered_like(cast_geometry, xfer_dest)
+        weight = params[0]
+        bias = params[1]
+        # QuantizedTensor weights dequantize into a fresh tensor per call and rely on ComfyUI's quant path.
+        if isinstance(weight, QuantizedTensor):
+            continue
+        # Apply each lowvram patch once into the block's prefetched buffer, matching ComfyUI rounding semantics.
+        if weight is not None and w_fn is not None:
+            w_patched = w_fn(weight.to(dtype=dtype))
+            if w_patched.dtype != weight.dtype:
+                w_patched = comfy.float.stochastic_rounding(w_patched, weight.dtype, seed=comfy.utils.string_to_seed(sub.seed_key))
+            if w_patched.data_ptr() != weight.data_ptr():
+                weight.copy_(w_patched)
+        if bias is not None and b_fn is not None:
+            b_patched = b_fn(bias.to(dtype=dtype))
+            if b_patched.dtype != bias.dtype:
+                b_patched = comfy.float.stochastic_rounding(b_patched, bias.dtype, seed=comfy.utils.string_to_seed(sub.seed_key))
+            if b_patched.data_ptr() != bias.data_ptr():
+                bias.copy_(b_patched)
+        # Snapshot prior temporary view attributes so _release_block_offloaded_prefetches leaves zero dangling refs.
+        frozen.append((sub, hasattr(sub, "_v_weight"), getattr(sub, "_v_weight", None), hasattr(sub, "_v_bias"), getattr(sub, "_v_bias", None), prefetch))
+        sub._v_weight = weight
+        sub._v_bias = bias
+        prefetch["resident"] = True
+    return frozen
+
+
+def _release_block_offloaded_prefetches(frozen):
+    """Restore temporary _v_weight/_v_bias views and resident flags before prefetch_queue_pop frees xfer_dest."""
+    for sub, had_w, prev_w, had_b, prev_b, prefetch in frozen:
+        if had_w:
+            sub._v_weight = prev_w
+        elif hasattr(sub, "_v_weight"):
+            delattr(sub, "_v_weight")
+        if had_b:
+            sub._v_bias = prev_b
+        elif hasattr(sub, "_v_bias"):
+            delattr(sub, "_v_bias")
+        prefetch["resident"] = False
+
+
 def _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, attention_scope, window_chunks, prefix_full_attention, kv_on_cpu, kv_dtype, kv_dequant_precision, device, dtype, transformer_options, endless_engine=None, sigma_v=None, block_index=None):
     """Run one MiniMax H3 DiTBlock layer-major across all chunks, dropping its KV cache on return."""
     shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = block.adaln_proj(t_emb)
@@ -578,9 +660,10 @@ def _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, pre
     head_dim = block.attn.head_dim
     inner = heads * head_dim
     pin_cpu = kv_on_cpu and device.type == "cuda"
-    attn_active = (endless_engine is not None) and endless_engine.is_active(sigma_v, block_index)
+    active_engine = endless_engine.resolve_for_layer(sigma_v, block_index) if endless_engine is not None else None
+    attn_active = active_engine is not None
     if attn_active:
-        endless_engine.log_active_once("layer-major", layout.seq_len)
+        active_engine.log_active_once("layer-major", layout.seq_len)
     # In GPU full-attention triton_fused mode, stream Pass 1 directly into one contiguous INT8-K / FP8-VT buffer
     # so Pass 2 executes 1-shot FlashAttention per query chunk with ZERO fp32 acc buffer (-565 MiB VRAM) and 2.7x speed.
     use_full_triton_sage = (not kv_on_cpu) and (attention_scope == "full") and (kv_dtype == "int8") and (kv_dequant_precision == "triton_fused") and can_use_triton_kv_int8_spec(device, dtype, head_dim)
@@ -596,8 +679,8 @@ def _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, pre
         del x_c
         q, k, v = block.attn.qkv_proj(h_norm).split(inner, dim=-1)
         del h_norm
-        if attn_active and endless_engine.needs_spatial_rope_boost():
-            rope_c = endless_engine.compute_rope_rotation_table(model, layout, device, dtype, start=s, stop=e)
+        if attn_active and active_engine.needs_spatial_rope_boost():
+            rope_c = active_engine.compute_rope_rotation_table(model, layout, device, dtype, start=s, stop=e)
         else:
             rope_c = h3_model.rope_rotation_table(model.rope_freqs(layout.position_ids[s:e], device), dtype)
         q, k = _apply_rms_and_rope_inplace(q, k, rope_c, block.attn, device)
@@ -609,8 +692,8 @@ def _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, pre
         v_t = v.transpose(0, 1).unsqueeze(0).contiguous()
         del q, k, v
         if attn_active:
-            q_t = endless_engine.scale_queries(q_t, layout.seq_len)
-            k_t = endless_engine.scale_keys_for_slice(k_t, layout, s, e)
+            q_t = active_engine.scale_queries(q_t, layout.seq_len)
+            k_t = active_engine.scale_keys_for_slice(k_t, layout, s, e)
         if use_full_triton_sage:
             sage_full_builder.append(k_t, v_t)
             del k_t, v_t
@@ -687,10 +770,10 @@ def _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, pre
             kv_indices = _select_kv_indices(idx, prefix_indices, video_indices, attention_scope, window_chunks, prefix_full_attention=prefix_full_attention)
             attn_out = _streamed_exact_attention(q_gpu, k_chunks, v_chunks, kv_indices, device, dtype, kv_dequant_precision)
         if attn_active:
-            if endless_engine.config.ref_local_mix != 0.0:
-                attn_out = _blend_chunk_ref_local_mix(attn_out, q_gpu, layout, s, e, idx, prefix_indices, k_chunks, v_chunks, k_all_gpu, v_all_gpu, use_full_gpu_cat, use_full_triton_sage, heads, block.attn.comfy_attention, transformer_options, kv_dequant_precision, device, dtype, endless_engine)
-            if endless_engine.config.detail_highpass != 0.0:
-                attn_out = endless_engine.apply_video_spatial_highpass(attn_out, layout, s, e)
+            if active_engine.config.ref_local_mix != 0.0:
+                attn_out = _blend_chunk_ref_local_mix(attn_out, q_gpu, layout, s, e, idx, prefix_indices, k_chunks, v_chunks, k_all_gpu, v_all_gpu, use_full_gpu_cat, use_full_triton_sage, heads, block.attn.comfy_attention, transformer_options, kv_dequant_precision, device, dtype, active_engine)
+            if active_engine.config.detail_highpass != 0.0:
+                attn_out = active_engine.apply_video_spatial_highpass(attn_out, layout, s, e)
         del q_gpu
         segs_c = _slice_mod_segments(mod_segments, s, e)
         x_c = h[s:e].to(device, non_blocking=True)
@@ -888,7 +971,12 @@ class LayerMajorH3Wrapper:
             layer_t0 = time.perf_counter()
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
             transformer_options["block_index"] = i
-            h = _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, self.attention_scope, self.window_chunks, self.prefix_full_attention, kv_on_cpu, self.kv_dtype, self.kv_dequant_precision, device, dtype, transformer_options, endless_engine=endless_engine, sigma_v=float(sigma_v), block_index=i)
+            # Freeze offloaded (signature=None) BF16 lowvram LoRA weights once per block so N chunks never apply N*LoRA.
+            frozen_prefetches = _freeze_block_offloaded_prefetches(block, dtype, device)
+            try:
+                h = _run_chunked_block(block, h, t_emb, mod_segments, layout, model, chunks, prefix_indices, video_indices, self.attention_scope, self.window_chunks, self.prefix_full_attention, kv_on_cpu, self.kv_dtype, self.kv_dequant_precision, device, dtype, transformer_options, endless_engine=endless_engine, sigma_v=float(sigma_v), block_index=i)
+            finally:
+                _release_block_offloaded_prefetches(frozen_prefetches)
             if self._active_preview_wrappers:
                 if device.type == "cuda":
                     # Sync before stopping the per-layer timer so kv=gpu + hidden=gpu reports true GPU s/L from layer 1.

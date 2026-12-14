@@ -140,6 +140,147 @@ if TRITON_AVAILABLE:
             tl.store(acc_ptr + pid_h * stride_ah + offs_m[:, None] * stride_am + offs_d[None, :], acc, mask=mask_m[:, None])
             tl.store(lse_ptr + pid_h * stride_lh + offs_m, new_lse, mask=mask_m)
 
+    @triton.jit
+    def _quant_frame_q_int8_kernel(q_ptr, qc_ptr, qs_ptr, stride_qh, stride_qm, stride_ch, stride_cm, stride_sh, heads, frame_rows, HEAD_DIM: tl.constexpr, BLOCK_M: tl.constexpr):
+        """Quantize per-frame slices of Q [1, H, n_frames*frame_rows, D] into aligned [n_frames*H, frame_rows, D] int8 without copying Q."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_fh = tl.program_id(1).to(tl.int64)
+        f_idx = pid_fh // heads
+        pid_h = pid_fh - f_idx * heads
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_d = tl.arange(0, HEAD_DIM).to(tl.int64)
+        mask_m = offs_m < frame_rows
+        src_row = f_idx * frame_rows + offs_m
+        x = tl.load(q_ptr + pid_h * stride_qh + src_row[:, None] * stride_qm + offs_d[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+        amax = tl.max(tl.abs(x))
+        scale = tl.maximum(amax * (1.0 / 127.0), 1e-5)
+        q = tl.extra.cuda.libdevice.rint(x * (1.0 / scale))
+        q = tl.maximum(tl.minimum(q, 127.0), -127.0).to(tl.int8)
+        tl.store(qc_ptr + pid_fh * stride_ch + offs_m[:, None] * stride_cm + offs_d[None, :], q, mask=mask_m[:, None])
+        tl.store(qs_ptr + pid_fh * stride_sh + pid_m, scale)
+
+    @triton.jit
+    def _flash_attn_sage_prefix_frame_blend_kernel(qc_ptr, qs_ptr, kc_ptr, ks_ptr, vt_ptr, vs_ptr, out_ptr, stride_qfh, stride_qm, stride_qsfh, stride_kh, stride_ksh, stride_vth, stride_vsh, stride_om, stride_oh, heads, frame_rows, va, chunk_start, Sk_pad, sm_scale_log2, mix, keep, HEAD_DIM: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+        """Single-pass SM89 INT8-K + FP8-VT FlashAttention over exact [0..va) U [f0..f1) per frame, blended in-place into out_ptr."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_fh = tl.program_id(1).to(tl.int64)
+        f_idx = pid_fh // heads
+        pid_h = pid_fh - f_idx * heads
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_d = tl.arange(0, HEAD_DIM).to(tl.int64)
+        mask_m = offs_m < frame_rows
+
+        q_i8 = tl.load(qc_ptr + pid_fh * stride_qfh + offs_m[:, None] * stride_qm + offs_d[None, :], mask=mask_m[:, None], other=0)
+        q_s = tl.load(qs_ptr + pid_fh * stride_qsfh + pid_m).to(tl.float32) * sm_scale_log2
+        kc_base = kc_ptr + pid_h * stride_kh
+        ks_base = ks_ptr + pid_h * stride_ksh
+        vt_base = vt_ptr + pid_h * stride_vth
+        vs_base = vs_ptr + pid_h * stride_vsh
+
+        m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+
+        # Range 1: exact prefix [0 .. va) — unmasked full tiles + at most one masked tail tile.
+        pre_full = va // BLOCK_N
+        for tile_n in range(0, pre_full):
+            offs_n = tile_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+            kc = tl.load(kc_base + offs_n[:, None] * HEAD_DIM + offs_d[None, :])
+            qk_scale = q_s * tl.load(ks_base + tile_n).to(tl.float32)
+            qk = tl.dot(q_i8, tl.trans(kc), out_dtype=tl.int32).to(tl.float32) * qk_scale
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            alpha = tl.math.exp2(m_i - m_ij)
+            p = tl.math.exp2(qk - m_ij[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None]
+            vt = tl.load(vt_base + offs_d[:, None] * Sk_pad + offs_n[None, :])
+            v_s = tl.load(vs_base + tile_n).to(tl.float32)
+            acc = acc + tl.dot(p.to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
+            m_i = m_ij
+
+        if pre_full * BLOCK_N < va:
+            offs_n = pre_full * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+            mask_n = offs_n < va
+            kc = tl.load(kc_base + offs_n[:, None] * HEAD_DIM + offs_d[None, :], mask=mask_n[:, None], other=0)
+            qk_scale = q_s * tl.load(ks_base + pre_full).to(tl.float32)
+            qk = tl.dot(q_i8, tl.trans(kc), out_dtype=tl.int32).to(tl.float32) * qk_scale
+            qk = tl.where(mask_n[None, :], qk, float("-inf"))
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            alpha = tl.math.exp2(m_i - m_ij)
+            p = tl.where(mask_n[None, :], tl.math.exp2(qk - m_ij[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None]
+            vt = tl.load(vt_base + offs_d[:, None] * Sk_pad + offs_n[None, :])
+            v_s = tl.load(vs_base + pre_full).to(tl.float32)
+            acc = acc + tl.dot(p.to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
+            m_i = m_ij
+
+        # Range 2: exact current video frame [f0 .. f1) — masked head, unmasked interior, masked tail.
+        f0 = chunk_start + f_idx * frame_rows
+        f1 = f0 + frame_rows
+        t_first = f0 // BLOCK_N
+        t_inner_start = (f0 + BLOCK_N - 1) // BLOCK_N
+        t_inner_end = f1 // BLOCK_N
+        t_last = (f1 - 1) // BLOCK_N
+
+        if t_first < t_inner_start:
+            offs_n = t_first * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+            mask_n = (offs_n >= f0) & (offs_n < f1)
+            kc = tl.load(kc_base + offs_n[:, None] * HEAD_DIM + offs_d[None, :], mask=mask_n[:, None], other=0)
+            qk_scale = q_s * tl.load(ks_base + t_first).to(tl.float32)
+            qk = tl.dot(q_i8, tl.trans(kc), out_dtype=tl.int32).to(tl.float32) * qk_scale
+            qk = tl.where(mask_n[None, :], qk, float("-inf"))
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            alpha = tl.math.exp2(m_i - m_ij)
+            p = tl.where(mask_n[None, :], tl.math.exp2(qk - m_ij[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None]
+            vt = tl.load(vt_base + offs_d[:, None] * Sk_pad + offs_n[None, :])
+            v_s = tl.load(vs_base + t_first).to(tl.float32)
+            acc = acc + tl.dot(p.to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
+            m_i = m_ij
+
+        for tile_n in range(t_inner_start, t_inner_end):
+            offs_n = tile_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+            kc = tl.load(kc_base + offs_n[:, None] * HEAD_DIM + offs_d[None, :])
+            qk_scale = q_s * tl.load(ks_base + tile_n).to(tl.float32)
+            qk = tl.dot(q_i8, tl.trans(kc), out_dtype=tl.int32).to(tl.float32) * qk_scale
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            alpha = tl.math.exp2(m_i - m_ij)
+            p = tl.math.exp2(qk - m_ij[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None]
+            vt = tl.load(vt_base + offs_d[:, None] * Sk_pad + offs_n[None, :])
+            v_s = tl.load(vs_base + tile_n).to(tl.float32)
+            acc = acc + tl.dot(p.to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
+            m_i = m_ij
+
+        if (t_last >= t_inner_end) & ((t_last != t_first) | (t_first == t_inner_start)):
+            offs_n = t_last * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+            mask_n = (offs_n >= f0) & (offs_n < f1)
+            kc = tl.load(kc_base + offs_n[:, None] * HEAD_DIM + offs_d[None, :], mask=mask_n[:, None], other=0)
+            qk_scale = q_s * tl.load(ks_base + t_last).to(tl.float32)
+            qk = tl.dot(q_i8, tl.trans(kc), out_dtype=tl.int32).to(tl.float32) * qk_scale
+            qk = tl.where(mask_n[None, :], qk, float("-inf"))
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            alpha = tl.math.exp2(m_i - m_ij)
+            p = tl.where(mask_n[None, :], tl.math.exp2(qk - m_ij[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None]
+            vt = tl.load(vt_base + offs_d[:, None] * Sk_pad + offs_n[None, :])
+            v_s = tl.load(vs_base + t_last).to(tl.float32)
+            acc = acc + tl.dot(p.to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
+            m_i = m_ij
+
+        inv_l = 1.0 / tl.maximum(l_i, 1e-12)
+        acc = acc * inv_l[:, None]
+        # Fused in-place blend directly into attn_out [Sq, H, D] with zero extra output buffer.
+        out_row = f_idx * frame_rows + offs_m
+        out_ptrs = out_ptr + out_row[:, None] * stride_om + pid_h * stride_oh + offs_d[None, :]
+        old = tl.load(out_ptrs, mask=mask_m[:, None], other=0.0).to(tl.float32)
+        blended = old * keep + acc * mix
+        tl.store(out_ptrs, blended.to(out_ptr.dtype.element_ty), mask=mask_m[:, None])
+
 
 def can_use_triton_kv_int8_spec(device, dtype, head_dim):
     """Return True when native INT8+FP8 Tensor Core Triton kernels support (device, dtype, head_dim)."""
@@ -269,3 +410,27 @@ def triton_flash_attn_int8_chunks(q_gpu, k_chunks, v_chunks, kv_indices, device,
 
     del acc, lse, qc, qs
     return out.view(sq, heads * head_dim)
+
+
+def triton_blend_ref_local_full_cache(attn_out, q_gpu, k_full_entry, v_full_entry, va, chunk_start, frame_rows, n_frames, mix):
+    """Fused SM89 INT8-K + FP8-VT per-frame [0..va) U [f0..f1) attention blended in-place into attn_out."""
+    _, heads, sq, head_dim = q_gpu.shape
+    bm = 64 if head_dim > 128 else 128
+    bn = _KV_BLOCK_N
+    fh = int(n_frames) * int(heads)
+    tiles_m = (int(frame_rows) + bm - 1) // bm
+    q_c = q_gpu.contiguous()
+    # Quantize per-frame Q slices directly from strided q_gpu into frame-aligned [n_frames*H, frame_rows, D] int8.
+    qc = torch.empty((fh, int(frame_rows), head_dim), device=q_c.device, dtype=torch.int8)
+    qs = torch.empty((fh, tiles_m), device=q_c.device, dtype=torch.float32)
+    _quant_frame_q_int8_kernel[(tiles_m, fh)](q_c, qc, qs, q_c.stride(1), q_c.stride(2), qc.stride(0), qc.stride(1), qs.stride(0), heads, int(frame_rows), HEAD_DIM=head_dim, BLOCK_M=bm, num_warps=4)
+    kc, ks = k_full_entry[0], k_full_entry[1]
+    vt, vs = v_full_entry[0], v_full_entry[1]
+    out_buf = attn_out if attn_out.is_contiguous() else attn_out.contiguous()
+    out_3d = out_buf.view(sq, heads, head_dim)
+    sm_scale_log2 = (1.0 / math.sqrt(float(head_dim))) * _LOG2E
+    mix_f = float(mix)
+    keep_f = 1.0 - mix_f
+    _flash_attn_sage_prefix_frame_blend_kernel[(tiles_m, fh)](qc, qs, kc, ks, vt, vs, out_3d, qc.stride(0), qc.stride(1), qs.stride(0), kc.stride(1), ks.stride(1), vt.stride(1), vs.stride(1), out_3d.stride(0), out_3d.stride(1), heads, int(frame_rows), int(va), int(chunk_start), int(vt.shape[3]), sm_scale_log2, mix_f, keep_f, HEAD_DIM=head_dim, BLOCK_M=bm, BLOCK_N=bn, num_warps=4, num_stages=2)
+    del qc, qs
+    return out_buf
