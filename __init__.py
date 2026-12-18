@@ -1,6 +1,7 @@
 from .nodes import HREndlessSampler
 from .python.endless_attention import HREndlessAttention
 from .python.layer_major_h3 import HREndlessChunkPerLayerPatch
+from .python.octree_refiner import HREndlessOctreeRefiner
 from .python.sharp_curve import HREndlessSharpCurvePatch
 from .python.selective_lora import HREndlessSamplerSelectiveLora
 from .python.preproduction import HREndlessGemmaPreProduction, HREndlessLegacyChunkPrompts, HREndlessLegacyPromptBake
@@ -15,6 +16,7 @@ NODE_CLASS_MAPPINGS = {
     "HREndlessAttention": HREndlessAttention,
     "HREndlessSharpCurvePatch": HREndlessSharpCurvePatch,
     "HREndlessChunkPerLayerPatch": HREndlessChunkPerLayerPatch,
+    "HREndlessOctreeRefiner": HREndlessOctreeRefiner,
     "HREndlessLegacyChunkPrompts": HREndlessLegacyChunkPrompts,
     "HREndlessLegacyPromptBake": HREndlessLegacyPromptBake,
     "HREndlessGemmaPreProduction": HREndlessGemmaPreProduction,
@@ -30,6 +32,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "HREndlessAttention": "HR Endless Attention",
     "HREndlessSharpCurvePatch": "HR Endless OpenH3 Patch",
     "HREndlessChunkPerLayerPatch": "HR Endless Chunk per Layer Patch",
+    "HREndlessOctreeRefiner": "HR Endless 3D Octree Refiner (R&D)",
     "HREndlessLegacyChunkPrompts": "HR Endless Pre-production — Legacy Chunk Prompts",
     "HREndlessGemmaPreProduction": "HR Endless Pre-production — Gemma 4",
     "HREndlessSampler": "HR Endless Sampler",

@@ -550,6 +550,39 @@ class LayerMajorH3Test(unittest.TestCase):
         self.assertFalse(hasattr(lin_fix, "_v_weight"))
         self.assertFalse(lin_fix._prefetch["resident"])
 
+    def test_triton_fp8_long_tail_attention_sink_no_underflow(self):
+        """FP8 P*256 scaling must preserve long-tail softmax mass behind an attention sink (previously collapsed to cos=0.42)."""
+        import math
+        pkg = os.path.basename(PLUGIN_ROOT)
+        tk = importlib.import_module("%s.python.triton_kv_int8" % pkg)
+        if not (torch.cuda.is_available() and tk.TRITON_AVAILABLE and torch.cuda.get_device_capability(0) >= (8, 9)):
+            self.skipTest("CUDA SM89+ + Triton required")
+        device = torch.device("cuda:0")
+        dtype = torch.bfloat16
+        torch.manual_seed(2027)
+        h, d, sq, sk = 4, 128, 256, 32768
+        q = torch.randn((1, h, sq, d), device=device, dtype=dtype) * 0.8
+        k = torch.randn((1, h, sk, d), device=device, dtype=dtype) * 0.8
+        v = torch.randn((1, h, sk, d), device=device, dtype=dtype)
+        # Coherent background value signal + realistic H3 attention sink (logit +9 on token 0 -> background p ~ 1.2e-4).
+        v[:, :, 64:, :] += 0.25
+        sink_c = math.sqrt(9.0 * math.sqrt(d))
+        q[:, :, :, 0] = sink_c
+        k[:, :, 0, 0] = sink_c
+        k[:, :, 1:, 0] = 0.0
+        ref = F.scaled_dot_product_attention(q, k, v).squeeze(0).transpose(0, 1).contiguous().reshape(sq, -1)
+        builder = tk.TritonSageFullKVBuilder(sk, h, d, device)
+        builder.append(k, v)
+        k_full, v_full = builder.finish()
+        out = tk.triton_flash_attn_int8_chunks(q, [k_full], [v_full], [0], device, dtype)
+        cos = F.cosine_similarity(ref.float().flatten().unsqueeze(0), out.float().flatten().unsqueeze(0)).item()
+        rel_l2 = (out.float() - ref.float()).norm().item() / max(ref.float().norm().item(), 1e-8)
+        norm_ratio = out.float().norm().item() / max(ref.float().norm().item(), 1e-8)
+        self.assertGreater(cos, 0.999)
+        self.assertLess(rel_l2, 0.03)
+        self.assertGreater(norm_ratio, 0.98)
+        self.assertLess(norm_ratio, 1.02)
+
 
 if __name__ == "__main__":
     unittest.main()

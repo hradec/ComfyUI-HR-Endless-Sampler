@@ -56,7 +56,8 @@ if TRITON_AVAILABLE:
         mask_n = offs_n < Sk
         v = tl.load(v_ptr + pid_h * stride_vh + offs_n[:, None] * stride_vn + offs_d[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
         amax = tl.max(tl.abs(v))
-        scale = tl.maximum(amax * (1.0 / 448.0), 1e-5)
+        # Scale V into [-3.0, +3.0] so P can be pre-scaled by 256.0 (2^8) in FP8 without overflowing FP16 MMA (64*256*3 = 49152 < 65504).
+        scale = tl.maximum(amax * (1.0 / 3.0), 1e-5)
         vf8 = (v * (1.0 / scale)).to(tl.float8e4nv)
         dst_n = dst_tok_off + offs_n
         # Padded tail columns receive 0.0 so interior + tail loads need zero masking on V.
@@ -105,9 +106,9 @@ if TRITON_AVAILABLE:
             acc = acc * alpha[:, None]
 
             vt = tl.load(vt_base + offs_d[:, None] * Sk_pad + offs_n[None, :])
-            v_s = tl.load(vs_base + tile_n).to(tl.float32)
-            # 2x-speed FP8 MMA with FP16 accumulator (<= 64*448 = 28672 < 65504) scaled into exact FP32 acc.
-            acc = acc + tl.dot(p.to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
+            v_s = tl.load(vs_base + tile_n).to(tl.float32) * (1.0 / 256.0)
+            # 2x-speed FP8 MMA with FP16 accumulator: P*256 prevents small-weight FP8 underflow (<= 64*256*3 = 49152 < 65504).
+            acc = acc + tl.dot((p * 256.0).to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
             m_i = m_ij
 
         n_full = n_tiles * BLOCK_N
@@ -121,13 +122,13 @@ if TRITON_AVAILABLE:
 
             m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
             alpha = tl.math.exp2(m_i - m_ij)
-            p = tl.math.exp2(qk - m_ij[:, None])
+            p = tl.where(mask_n[None, :], tl.math.exp2(qk - m_ij[:, None]), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None]
 
             vt = tl.load(vt_base + offs_d[:, None] * Sk_pad + offs_n[None, :])
-            v_s = tl.load(vs_base + n_tiles).to(tl.float32)
-            acc = acc + tl.dot(p.to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
+            v_s = tl.load(vs_base + n_tiles).to(tl.float32) * (1.0 / 256.0)
+            acc = acc + tl.dot((p * 256.0).to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
             m_i = m_ij
 
         inv_l = 1.0 / tl.maximum(l_i, 1e-12)
@@ -194,8 +195,8 @@ if TRITON_AVAILABLE:
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None]
             vt = tl.load(vt_base + offs_d[:, None] * Sk_pad + offs_n[None, :])
-            v_s = tl.load(vs_base + tile_n).to(tl.float32)
-            acc = acc + tl.dot(p.to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
+            v_s = tl.load(vs_base + tile_n).to(tl.float32) * (1.0 / 256.0)
+            acc = acc + tl.dot((p * 256.0).to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
             m_i = m_ij
 
         if pre_full * BLOCK_N < va:
@@ -211,8 +212,8 @@ if TRITON_AVAILABLE:
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None]
             vt = tl.load(vt_base + offs_d[:, None] * Sk_pad + offs_n[None, :])
-            v_s = tl.load(vs_base + pre_full).to(tl.float32)
-            acc = acc + tl.dot(p.to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
+            v_s = tl.load(vs_base + pre_full).to(tl.float32) * (1.0 / 256.0)
+            acc = acc + tl.dot((p * 256.0).to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
             m_i = m_ij
 
         # Range 2: exact current video frame [f0 .. f1) — masked head, unmasked interior, masked tail.
@@ -236,8 +237,8 @@ if TRITON_AVAILABLE:
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None]
             vt = tl.load(vt_base + offs_d[:, None] * Sk_pad + offs_n[None, :])
-            v_s = tl.load(vs_base + t_first).to(tl.float32)
-            acc = acc + tl.dot(p.to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
+            v_s = tl.load(vs_base + t_first).to(tl.float32) * (1.0 / 256.0)
+            acc = acc + tl.dot((p * 256.0).to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
             m_i = m_ij
 
         for tile_n in range(t_inner_start, t_inner_end):
@@ -251,8 +252,8 @@ if TRITON_AVAILABLE:
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None]
             vt = tl.load(vt_base + offs_d[:, None] * Sk_pad + offs_n[None, :])
-            v_s = tl.load(vs_base + tile_n).to(tl.float32)
-            acc = acc + tl.dot(p.to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
+            v_s = tl.load(vs_base + tile_n).to(tl.float32) * (1.0 / 256.0)
+            acc = acc + tl.dot((p * 256.0).to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
             m_i = m_ij
 
         if (t_last >= t_inner_end) & ((t_last != t_first) | (t_first == t_inner_start)):
@@ -268,8 +269,8 @@ if TRITON_AVAILABLE:
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None]
             vt = tl.load(vt_base + offs_d[:, None] * Sk_pad + offs_n[None, :])
-            v_s = tl.load(vs_base + t_last).to(tl.float32)
-            acc = acc + tl.dot(p.to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
+            v_s = tl.load(vs_base + t_last).to(tl.float32) * (1.0 / 256.0)
+            acc = acc + tl.dot((p * 256.0).to(tl.float8e4nv), tl.trans(vt), out_dtype=tl.float16).to(tl.float32) * v_s
             m_i = m_ij
 
         inv_l = 1.0 / tl.maximum(l_i, 1e-12)
